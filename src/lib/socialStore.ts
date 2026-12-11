@@ -65,19 +65,53 @@ function getMemoryDb(): SocialDatabase {
   return globalThis.__msmpSocialDb;
 }
 
+function normalizeDb(raw: unknown): SocialDatabase {
+  let obj: unknown = raw;
+  if (typeof obj === "string") {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return structuredClone(DEFAULT_DB);
+    }
+  }
+  if (typeof obj === "string") {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return structuredClone(DEFAULT_DB);
+    }
+  }
+  if (!obj || typeof obj !== "object") {
+    return structuredClone(DEFAULT_DB);
+  }
+  const rec = obj as Partial<SocialDatabase>;
+  return {
+    profiles: rec.profiles ?? {},
+    friends: rec.friends ?? {},
+    incomingRequests: rec.incomingRequests ?? {},
+    outgoingRequests: rec.outgoingRequests ?? {},
+    invites: rec.invites ?? {},
+  };
+}
+
 async function readDb(): Promise<SocialDatabase> {
   if (!isRedisConfigured) {
     return getMemoryDb();
   }
   try {
-    const res = await fetch(`${REDIS_URL}/get/${encodeURIComponent(REDIS_KEY)}`, {
-      headers: { Authorization: `Bearer ${REDIS_TOKEN}` },
+    const res = await fetch(`${REDIS_URL}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${REDIS_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(["GET", REDIS_KEY]),
       cache: "no-store",
     });
     if (!res.ok) return getMemoryDb();
-    const data = (await res.json()) as { result?: string | null };
+    const data = (await res.json()) as { result?: unknown };
     if (!data.result) return structuredClone(DEFAULT_DB);
-    return JSON.parse(data.result) as SocialDatabase;
+    return normalizeDb(data.result);
   } catch {
     return getMemoryDb();
   }
@@ -89,13 +123,13 @@ async function writeDb(db: SocialDatabase): Promise<void> {
     return;
   }
   try {
-    await fetch(`${REDIS_URL}/set/${encodeURIComponent(REDIS_KEY)}`, {
+    await fetch(`${REDIS_URL}`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${REDIS_TOKEN}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify(JSON.stringify(db)),
+      body: JSON.stringify(["SET", REDIS_KEY, JSON.stringify(db)]),
     });
   } catch {
     globalThis.__msmpSocialDb = db;
