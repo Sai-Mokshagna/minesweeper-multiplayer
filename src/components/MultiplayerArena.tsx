@@ -53,6 +53,7 @@ import {
 import { sound } from "@/lib/sound";
 import { LedDisplay } from "./LedDisplay";
 import { MinesweeperBoard } from "./MinesweeperBoard";
+import { FriendsPanel } from "./FriendsPanel";
 
 export function MultiplayerArena() {
   // User & Room entry state
@@ -1064,13 +1065,14 @@ export function MultiplayerArena() {
             : "bg-[#e5e7eb] text-slate-900"
         }`}
       >
-        <div
-          className={`w-full max-w-xl rounded-xl border p-6 sm:p-8 shadow-2xl ${
-            theme === "dark"
-              ? "bg-[#242a31] border-[#38414b]"
-              : "bg-white border-slate-300"
-          }`}
-        >
+        <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-5 items-start">
+          <div
+            className={`w-full rounded-xl border p-6 sm:p-8 shadow-2xl ${
+              theme === "dark"
+                ? "bg-[#242a31] border-[#38414b]"
+                : "bg-white border-slate-300"
+            }`}
+          >
           <div className="flex items-center justify-between mb-6">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-2xl">
@@ -1271,6 +1273,19 @@ export function MultiplayerArena() {
               <span>Left-click: Reveal/Chord · Right-click: Flag</span>
             </div>
           </div>
+          </div>
+
+          <FriendsPanel
+            theme={theme}
+            currentRoom={null}
+            onJoinRoomCode={(code) => {
+              setJoinCode(code);
+              void joinRoom(code);
+            }}
+            onProfileName={(name) => {
+              if (!nickname.trim()) setNickname(name);
+            }}
+          />
         </div>
       </div>
     );
@@ -1672,6 +1687,22 @@ export function MultiplayerArena() {
               ))}
             </div>
           </div>
+
+          {/* Friends & Quick Invites */}
+          <FriendsPanel
+            theme={theme}
+            currentRoom={{
+              roomCode,
+              difficulty: settings.difficulty,
+              mode: settings.mode,
+              playerCount: players.length,
+            }}
+            onJoinRoomCode={(code) => {
+              leaveRoom();
+              setJoinCode(code);
+              void joinRoom(code);
+            }}
+          />
 
           {/* Room Chat */}
           <div
