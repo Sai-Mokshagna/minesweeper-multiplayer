@@ -56,6 +56,41 @@ const REDIS_KEY = "msmp:social_db:v1";
 
 declare global {
   var __msmpSocialDb: SocialDatabase | undefined;
+  var __msmpSocialLock: Promise<void> | undefined;
+}
+
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isSafeKey(key: string): boolean {
+  return Boolean(key) && !FORBIDDEN_KEYS.has(key);
+}
+
+function getOwn<T>(record: Record<string, T>, key: string): T | undefined {
+  if (!isSafeKey(key) || !Object.hasOwn(record, key)) return undefined;
+  return record[key];
+}
+
+function sanitizeRecord<T>(raw: unknown): Record<string, T> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, T> = {};
+  for (const key of Object.keys(raw as Record<string, unknown>)) {
+    if (isSafeKey(key)) {
+      out[key] = (raw as Record<string, T>)[key];
+    }
+  }
+  return out;
+}
+
+function withDbLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = globalThis.__msmpSocialLock ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  globalThis.__msmpSocialLock = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
 }
 
 function getMemoryDb(): SocialDatabase {
@@ -81,16 +116,16 @@ function normalizeDb(raw: unknown): SocialDatabase {
       return structuredClone(DEFAULT_DB);
     }
   }
-  if (!obj || typeof obj !== "object") {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     return structuredClone(DEFAULT_DB);
   }
   const rec = obj as Partial<SocialDatabase>;
   return {
-    profiles: rec.profiles ?? {},
-    friends: rec.friends ?? {},
-    incomingRequests: rec.incomingRequests ?? {},
-    outgoingRequests: rec.outgoingRequests ?? {},
-    invites: rec.invites ?? {},
+    profiles: sanitizeRecord<UserProfile>(rec.profiles),
+    friends: sanitizeRecord<string[]>(rec.friends),
+    incomingRequests: sanitizeRecord<string[]>(rec.incomingRequests),
+    outgoingRequests: sanitizeRecord<string[]>(rec.outgoingRequests),
+    invites: sanitizeRecord<RoomInvite[]>(rec.invites),
   };
 }
 
@@ -98,23 +133,21 @@ async function readDb(): Promise<SocialDatabase> {
   if (!isRedisConfigured) {
     return getMemoryDb();
   }
-  try {
-    const res = await fetch(`${REDIS_URL}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${REDIS_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(["GET", REDIS_KEY]),
-      cache: "no-store",
-    });
-    if (!res.ok) return getMemoryDb();
-    const data = (await res.json()) as { result?: unknown };
-    if (!data.result) return structuredClone(DEFAULT_DB);
-    return normalizeDb(data.result);
-  } catch {
-    return getMemoryDb();
+  const res = await fetch(`${REDIS_URL}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${REDIS_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(["GET", REDIS_KEY]),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`Redis GET failed with status ${res.status}`);
   }
+  const data = (await res.json()) as { result?: unknown };
+  if (!data.result) return structuredClone(DEFAULT_DB);
+  return normalizeDb(data.result);
 }
 
 async function writeDb(db: SocialDatabase): Promise<void> {
@@ -122,32 +155,48 @@ async function writeDb(db: SocialDatabase): Promise<void> {
     globalThis.__msmpSocialDb = db;
     return;
   }
-  try {
-    await fetch(`${REDIS_URL}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${REDIS_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(["SET", REDIS_KEY, JSON.stringify(db)]),
-    });
-  } catch {
-    globalThis.__msmpSocialDb = db;
+  const res = await fetch(`${REDIS_URL}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${REDIS_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(["SET", REDIS_KEY, JSON.stringify(db)]),
+  });
+  if (!res.ok) {
+    throw new Error(`Redis SET failed with status ${res.status}`);
   }
 }
 
-function makeFriendCode(email: string): string {
-  let hash = 0;
-  for (let i = 0; i < email.length; i++) {
-    hash = (hash * 31 + email.charCodeAt(i)) >>> 0;
-  }
-  const num = (hash % 9000) + 1000;
+function makeFriendCode(
+  email: string,
+  existingProfiles: Record<string, UserProfile>
+): string {
+  const usedCodes = new Set(
+    Object.values(existingProfiles).map((p) => p.friendCode.toUpperCase())
+  );
   const prefix = email
     .replace(/[^a-zA-Z]/g, "")
     .slice(0, 2)
     .toUpperCase()
     .padEnd(2, "M");
-  return `${prefix}-${num}`;
+
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const input = attempt === 0 ? email : `${email}:${attempt}`;
+    let hash = 0;
+    for (let i = 0; i < input.length; i++) {
+      hash = (hash * 31 + input.charCodeAt(i)) >>> 0;
+    }
+    const num = (hash % 9000) + 1000;
+    const code = `${prefix}-${num}`;
+    if (!usedCodes.has(code)) {
+      return code;
+    }
+  }
+
+  // Fallback with random 4-digit suffix if all 25 deterministic attempts collided
+  const randomNum = Math.floor(1000 + Math.random() * 9000);
+  return `${prefix}-${randomNum}`;
 }
 
 export async function upsertUserAndGetSocialState(user: {
@@ -157,131 +206,172 @@ export async function upsertUserAndGetSocialState(user: {
   room?: RoomPresence | null;
 }) {
   const email = user.email.toLowerCase().trim();
-  const db = await readDb();
-  const now = Date.now();
+  if (!isSafeKey(email)) {
+    throw new Error("Invalid user email");
+  }
 
-  const existing = db.profiles[email];
-  db.profiles[email] = {
-    email,
-    name: user.name || existing?.name || email.split("@")[0],
-    image: user.image ?? existing?.image,
-    friendCode: existing?.friendCode || makeFriendCode(email),
-    lastSeen: now,
-    currentRoom: user.room !== undefined ? user.room : (existing?.currentRoom ?? null),
-  };
+  return withDbLock(async () => {
+    const db = await readDb();
+    const now = Date.now();
 
-  // Prune expired invites (>10 mins)
-  const myInvites = (db.invites[email] || []).filter(
-    (inv) => now - inv.createdAt < 10 * 60 * 1000
+    const existing = getOwn(db.profiles, email);
+    db.profiles[email] = {
+      email,
+      name: user.name || existing?.name || email.split("@")[0],
+      image: user.image ?? existing?.image,
+      friendCode: existing?.friendCode || makeFriendCode(email, db.profiles),
+      lastSeen: now,
+      currentRoom:
+        user.room !== undefined ? user.room : (existing?.currentRoom ?? null),
+    };
+
+    // Prune expired invites (>24 hours)
+    const myInvites = (getOwn(db.invites, email) || []).filter(
+      (inv) => now - inv.createdAt < 24 * 60 * 60 * 1000
+    );
+    db.invites[email] = myInvites;
+
+    await writeDb(db);
+
+    const friendEmails = getOwn(db.friends, email) || [];
+    const friends = friendEmails
+      .map((fe) => getOwn(db.profiles, fe))
+      .filter((p): p is UserProfile => Boolean(p))
+      .map((p) => ({
+        ...p,
+        online: now - p.lastSeen < 45_000,
+      }));
+
+    const incomingRequests = (getOwn(db.incomingRequests, email) || [])
+      .map((re) => getOwn(db.profiles, re))
+      .filter((p): p is UserProfile => Boolean(p));
+
+    const outgoingRequests = (getOwn(db.outgoingRequests, email) || [])
+      .map((te) => getOwn(db.profiles, te))
+      .filter((p): p is UserProfile => Boolean(p));
+
+    return {
+      profile: db.profiles[email],
+      friends,
+      incomingRequests,
+      outgoingRequests,
+      invites: myInvites,
+      storageMode: isRedisConfigured ? "redis" : "memory",
+    };
+  });
+}
+
+function acceptFriendRequestOnDb(
+  db: SocialDatabase,
+  myEmail: string,
+  fromEmail: string
+): { ok: boolean; message: string; error?: string } {
+  const incoming = getOwn(db.incomingRequests, myEmail) || [];
+  if (!incoming.includes(fromEmail)) {
+    const error = "No pending friend request from this user.";
+    return { ok: false, error, message: error };
+  }
+
+  db.incomingRequests[myEmail] = incoming.filter((e) => e !== fromEmail);
+  db.outgoingRequests[fromEmail] = (
+    getOwn(db.outgoingRequests, fromEmail) || []
+  ).filter((e) => e !== myEmail);
+
+  db.friends[myEmail] = Array.from(
+    new Set([...(getOwn(db.friends, myEmail) || []), fromEmail])
   );
-  db.invites[email] = myInvites;
+  db.friends[fromEmail] = Array.from(
+    new Set([...(getOwn(db.friends, fromEmail) || []), myEmail])
+  );
 
-  await writeDb(db);
-
-  const friendEmails = db.friends[email] || [];
-  const friends = friendEmails
-    .map((fe) => db.profiles[fe])
-    .filter(Boolean)
-    .map((p) => ({
-      ...p,
-      online: now - p.lastSeen < 45_000,
-    }));
-
-  const incomingRequests = (db.incomingRequests[email] || [])
-    .map((re) => db.profiles[re])
-    .filter(Boolean);
-
-  const outgoingRequests = (db.outgoingRequests[email] || [])
-    .map((te) => db.profiles[te])
-    .filter(Boolean);
-
-  return {
-    profile: db.profiles[email],
-    friends,
-    incomingRequests,
-    outgoingRequests,
-    invites: myInvites,
-    storageMode: isRedisConfigured ? "redis" : "memory",
-  };
+  return { ok: true, message: "Friend added!" };
 }
 
 export async function addFriendByTarget(
   fromEmailRaw: string,
   targetRaw: string
-): Promise<{ ok: boolean; message: string }> {
+): Promise<{ ok: boolean; message: string; error?: string }> {
   const fromEmail = fromEmailRaw.toLowerCase().trim();
   const target = targetRaw.trim();
+  if (!isSafeKey(fromEmail)) {
+    return { ok: false, message: "Invalid user." };
+  }
   if (!target) return { ok: false, message: "Enter an email or friend code." };
 
-  const db = await readDb();
-  const targetLower = target.toLowerCase();
-  const targetUpper = target.toUpperCase();
+  return withDbLock(async () => {
+    const db = await readDb();
+    const targetLower = target.toLowerCase();
+    const targetUpper = target.toUpperCase();
 
-  let targetProfile = db.profiles[targetLower];
-  if (!targetProfile) {
-    targetProfile = Object.values(db.profiles).find(
-      (p) => p.friendCode.toUpperCase() === targetUpper
-    )!;
-  }
+    let targetProfile = getOwn(db.profiles, targetLower);
+    if (!targetProfile) {
+      targetProfile = Object.values(db.profiles).find(
+        (p) => p.friendCode.toUpperCase() === targetUpper
+      );
+    }
 
-  if (!targetProfile) {
-    return {
-      ok: false,
-      message: "Player not found yet. Ask them to sign in once first!",
-    };
-  }
+    if (!targetProfile || !isSafeKey(targetProfile.email)) {
+      return {
+        ok: false,
+        message: "Player not found yet. Ask them to sign in once first!",
+      };
+    }
 
-  const toEmail = targetProfile.email;
-  if (toEmail === fromEmail) {
-    return { ok: false, message: "You cannot add yourself as a friend." };
-  }
+    const toEmail = targetProfile.email;
+    if (toEmail === fromEmail) {
+      return { ok: false, message: "You cannot add yourself as a friend." };
+    }
 
-  const myFriends = new Set(db.friends[fromEmail] || []);
-  if (myFriends.has(toEmail)) {
-    return { ok: false, message: `${targetProfile.name} is already your friend.` };
-  }
+    const myFriends = new Set(getOwn(db.friends, fromEmail) || []);
+    if (myFriends.has(toEmail)) {
+      return {
+        ok: false,
+        message: `${targetProfile.name} is already your friend.`,
+      };
+    }
 
-  // If they already sent us a request, auto-accept!
-  const myIncoming = new Set(db.incomingRequests[fromEmail] || []);
-  if (myIncoming.has(toEmail)) {
-    return acceptFriendRequest(fromEmail, toEmail);
-  }
+    // If they already sent us a request, auto-accept!
+    const myIncoming = new Set(getOwn(db.incomingRequests, fromEmail) || []);
+    if (myIncoming.has(toEmail)) {
+      const res = acceptFriendRequestOnDb(db, fromEmail, toEmail);
+      if (res.ok) {
+        await writeDb(db);
+      }
+      return res;
+    }
 
-  db.incomingRequests[toEmail] = Array.from(
-    new Set([...(db.incomingRequests[toEmail] || []), fromEmail])
-  );
-  db.outgoingRequests[fromEmail] = Array.from(
-    new Set([...(db.outgoingRequests[fromEmail] || []), toEmail])
-  );
+    db.incomingRequests[toEmail] = Array.from(
+      new Set([...(getOwn(db.incomingRequests, toEmail) || []), fromEmail])
+    );
+    db.outgoingRequests[fromEmail] = Array.from(
+      new Set([...(getOwn(db.outgoingRequests, fromEmail) || []), toEmail])
+    );
 
-  await writeDb(db);
-  return { ok: true, message: `Friend request sent to ${targetProfile.name}!` };
+    await writeDb(db);
+    return { ok: true, message: `Friend request sent to ${targetProfile.name}!` };
+  });
 }
 
 export async function acceptFriendRequest(
   myEmailRaw: string,
   fromEmailRaw: string
-): Promise<{ ok: boolean; message: string }> {
+): Promise<{ ok: boolean; message: string; error?: string }> {
   const myEmail = myEmailRaw.toLowerCase().trim();
   const fromEmail = fromEmailRaw.toLowerCase().trim();
-  const db = await readDb();
+  if (!isSafeKey(myEmail) || !isSafeKey(fromEmail)) {
+    const error = "No pending friend request from this user.";
+    return { ok: false, error, message: error };
+  }
 
-  db.incomingRequests[myEmail] = (db.incomingRequests[myEmail] || []).filter(
-    (e) => e !== fromEmail
-  );
-  db.outgoingRequests[fromEmail] = (db.outgoingRequests[fromEmail] || []).filter(
-    (e) => e !== myEmail
-  );
-
-  db.friends[myEmail] = Array.from(
-    new Set([...(db.friends[myEmail] || []), fromEmail])
-  );
-  db.friends[fromEmail] = Array.from(
-    new Set([...(db.friends[fromEmail] || []), myEmail])
-  );
-
-  await writeDb(db);
-  return { ok: true, message: "Friend added!" };
+  return withDbLock(async () => {
+    const db = await readDb();
+    const res = acceptFriendRequestOnDb(db, myEmail, fromEmail);
+    if (!res.ok) {
+      return res;
+    }
+    await writeDb(db);
+    return res;
+  });
 }
 
 export async function declineFriendRequest(
@@ -290,15 +380,18 @@ export async function declineFriendRequest(
 ): Promise<void> {
   const myEmail = myEmailRaw.toLowerCase().trim();
   const fromEmail = fromEmailRaw.toLowerCase().trim();
-  const db = await readDb();
+  if (!isSafeKey(myEmail) || !isSafeKey(fromEmail)) return;
 
-  db.incomingRequests[myEmail] = (db.incomingRequests[myEmail] || []).filter(
-    (e) => e !== fromEmail
-  );
-  db.outgoingRequests[fromEmail] = (db.outgoingRequests[fromEmail] || []).filter(
-    (e) => e !== myEmail
-  );
-  await writeDb(db);
+  await withDbLock(async () => {
+    const db = await readDb();
+    db.incomingRequests[myEmail] = (
+      getOwn(db.incomingRequests, myEmail) || []
+    ).filter((e) => e !== fromEmail);
+    db.outgoingRequests[fromEmail] = (
+      getOwn(db.outgoingRequests, fromEmail) || []
+    ).filter((e) => e !== myEmail);
+    await writeDb(db);
+  });
 }
 
 export async function removeFriend(
@@ -307,15 +400,18 @@ export async function removeFriend(
 ): Promise<void> {
   const myEmail = myEmailRaw.toLowerCase().trim();
   const friendEmail = friendEmailRaw.toLowerCase().trim();
-  const db = await readDb();
+  if (!isSafeKey(myEmail) || !isSafeKey(friendEmail)) return;
 
-  db.friends[myEmail] = (db.friends[myEmail] || []).filter(
-    (e) => e !== friendEmail
-  );
-  db.friends[friendEmail] = (db.friends[friendEmail] || []).filter(
-    (e) => e !== myEmail
-  );
-  await writeDb(db);
+  await withDbLock(async () => {
+    const db = await readDb();
+    db.friends[myEmail] = (getOwn(db.friends, myEmail) || []).filter(
+      (e) => e !== friendEmail
+    );
+    db.friends[friendEmail] = (getOwn(db.friends, friendEmail) || []).filter(
+      (e) => e !== myEmail
+    );
+    await writeDb(db);
+  });
 }
 
 export async function sendRoomInvite(params: {
@@ -327,29 +423,43 @@ export async function sendRoomInvite(params: {
   difficulty: DifficultyKey;
   mode: MultiplayerMode;
 }): Promise<{ ok: boolean; message: string }> {
+  const fromEmail = params.fromEmail.toLowerCase().trim();
   const toEmail = params.toEmail.toLowerCase().trim();
-  const db = await readDb();
-  const now = Date.now();
+  if (!isSafeKey(fromEmail) || !isSafeKey(toEmail)) {
+    return { ok: false, message: "Invalid user." };
+  }
 
-  const invite: RoomInvite = {
-    id: `inv-${Math.random().toString(36).slice(2, 9)}`,
-    fromEmail: params.fromEmail.toLowerCase().trim(),
-    fromName: params.fromName,
-    fromImage: params.fromImage,
-    toEmail,
-    roomCode: params.roomCode,
-    difficulty: params.difficulty,
-    mode: params.mode,
-    createdAt: now,
-  };
+  return withDbLock(async () => {
+    const db = await readDb();
+    const myFriends = getOwn(db.friends, fromEmail) || [];
+    if (!myFriends.includes(toEmail)) {
+      return { ok: false, message: "You can only invite friends." };
+    }
 
-  const existing = (db.invites[toEmail] || []).filter(
-    (i) => i.roomCode !== params.roomCode || i.fromEmail !== invite.fromEmail
-  );
-  db.invites[toEmail] = [invite, ...existing].slice(0, 10);
+    const now = Date.now();
+    const invite: RoomInvite = {
+      id: `inv-${Math.random().toString(36).slice(2, 9)}`,
+      fromEmail,
+      fromName: params.fromName,
+      fromImage: params.fromImage,
+      toEmail,
+      roomCode: params.roomCode,
+      difficulty: params.difficulty,
+      mode: params.mode,
+      createdAt: now,
+    };
 
-  await writeDb(db);
-  return { ok: true, message: "Room invite sent!" };
+    const maxAgeMs = 24 * 60 * 60 * 1000;
+    const existing = (getOwn(db.invites, toEmail) || []).filter(
+      (i) =>
+        now - i.createdAt < maxAgeMs &&
+        (i.roomCode !== params.roomCode || i.fromEmail !== invite.fromEmail)
+    );
+    db.invites[toEmail] = [invite, ...existing].slice(0, 20);
+
+    await writeDb(db);
+    return { ok: true, message: "Room invite sent!" };
+  });
 }
 
 export async function dismissInvite(
@@ -357,9 +467,13 @@ export async function dismissInvite(
   inviteId: string
 ): Promise<void> {
   const myEmail = myEmailRaw.toLowerCase().trim();
-  const db = await readDb();
-  db.invites[myEmail] = (db.invites[myEmail] || []).filter(
-    (i) => i.id !== inviteId
-  );
-  await writeDb(db);
+  if (!isSafeKey(myEmail) || !inviteId) return;
+
+  await withDbLock(async () => {
+    const db = await readDb();
+    db.invites[myEmail] = (getOwn(db.invites, myEmail) || []).filter(
+      (i) => i.id !== inviteId
+    );
+    await writeDb(db);
+  });
 }

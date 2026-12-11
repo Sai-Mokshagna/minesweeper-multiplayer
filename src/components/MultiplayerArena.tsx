@@ -9,6 +9,7 @@ import {
   Crown,
   Flag,
   LogOut,
+  MessageSquare,
   Moon,
   Play,
   RotateCcw,
@@ -55,6 +56,8 @@ import { LedDisplay } from "./LedDisplay";
 import { MinesweeperBoard } from "./MinesweeperBoard";
 import { FriendsPanel } from "./FriendsPanel";
 
+type SidebarTab = "leaderboard" | "chat" | "friends";
+
 export function MultiplayerArena() {
   // User & Room entry state
   const [nickname, setNickname] = useState("");
@@ -65,15 +68,18 @@ export function MultiplayerArena() {
   const [connStatus, setConnStatus] = useState<
     "disconnected" | "connecting" | "connected" | "error"
   >("disconnected");
+  const [connecting, setConnecting] = useState(false);
   const [connError, setConnError] = useState<string | null>(null);
 
-  // Visual / UX preferences (matching minesweeper.online)
+  // Visual / UX preferences
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [tileSize, setTileSize] = useState<number>(28);
   const [soundOn, setSoundOn] = useState(true);
   const [flagMode, setFlagMode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [isPressingCell, setIsPressingCell] = useState(false);
+  const [activeTab, setActiveTab] = useState<SidebarTab>("leaderboard");
+  const [unreadChat, setUnreadChat] = useState(0);
 
   // Room & Multiplayer state
   const [settings, setSettings] = useState<RoomSettings>({
@@ -106,6 +112,7 @@ export function MultiplayerArena() {
   const dedupRef = useRef<Deduplicator>(new Deduplicator());
   const matchStartMsRef = useRef<number | null>(null);
   const lastCursorSentRef = useRef<number>(0);
+  const board3BVRef = useRef<number>(0);
 
   // Authoritative host state refs
   const isHostRef = useRef(false);
@@ -116,6 +123,21 @@ export function MultiplayerArena() {
   const matchRef = useRef<MatchConfig | null>(match);
   const coopBoardRef = useRef<CellState[][] | null>(null);
   const coopInitRef = useRef<boolean>(false);
+
+  // Guest transition tracking for sound cues
+  const prevPhaseRef = useRef<RoomPhase>("lobby");
+  const prevMyMinesHitRef = useRef<number>(0);
+
+  // Timers & DOM refs
+  const leaveDestroyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyLinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stunExpiryTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const activeTabRef = useRef<SidebarTab>(activeTab);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
   // Read ?room= from URL on mount
   useEffect(() => {
@@ -136,24 +158,79 @@ export function MultiplayerArena() {
     sound.enabled = soundOn;
   }, [soundOn]);
 
-  // Live timer & stun ticker
+  // Auto-scroll room chat when new messages arrive
   useEffect(() => {
+    if (activeTab !== "chat") return;
+    const el = chatScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [chat, activeTab]);
+
+  // Elapsed match timer — only runs while a match clock is actively ticking
+  const timerActive =
+    phase === "playing" &&
+    (settings.mode === "coop" ? players.length > 0 : localStatus === "playing");
+
+  useEffect(() => {
+    if (!timerActive) return;
     const interval = setInterval(() => {
-      setNowMs(Date.now());
-      if (
-        phase === "playing" &&
-        matchStartMsRef.current !== null &&
-        (settings.mode === "coop" || localStatus === "playing")
-      ) {
+      if (matchStartMsRef.current !== null) {
         const secs = Math.floor((Date.now() - matchStartMsRef.current) / 1000);
-        setElapsedSec(Math.min(999, secs));
+        setElapsedSec(Math.min(999, Math.max(0, secs)));
       }
     }, 250);
     return () => clearInterval(interval);
-  }, [phase, localStatus, settings.mode]);
+  }, [timerActive]);
+
+  // Stun countdown ticker — only runs when at least one player is stunned in Co-op
+  const hasStunnedPlayer =
+    phase === "playing" &&
+    settings.mode === "coop" &&
+    players.some((p) => p.status === "stunned");
+
+  useEffect(() => {
+    if (!hasStunnedPlayer) return;
+    Promise.resolve().then(() => setNowMs(Date.now()));
+    const interval = setInterval(() => {
+      setNowMs(Date.now());
+    }, 250);
+    return () => clearInterval(interval);
+  }, [hasStunnedPlayer]);
+
+  const clearStunTimers = useCallback(() => {
+    for (const t of stunExpiryTimersRef.current) {
+      clearTimeout(t);
+    }
+    stunExpiryTimersRef.current.clear();
+  }, []);
+
+  const destroyConnections = useCallback(() => {
+    if (leaveDestroyTimerRef.current) {
+      clearTimeout(leaveDestroyTimerRef.current);
+      leaveDestroyTimerRef.current = null;
+    }
+    peerRef.current?.destroy();
+    peerRef.current = null;
+    hostConnRef.current = null;
+    guestConnsRef.current.clear();
+    bcRef.current?.close();
+    bcRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearStunTimers();
+      if (copyLinkTimerRef.current) clearTimeout(copyLinkTimerRef.current);
+      destroyConnections();
+    };
+  }, [clearStunTimers, destroyConnections]);
 
   const appendChat = useCallback((msg: ChatMessage) => {
     setChat((prev) => [...prev.slice(-79), msg]);
+    if (activeTabRef.current !== "chat") {
+      setUnreadChat((c) => Math.min(99, c + 1));
+    }
   }, []);
 
   const broadcastFromHost = useCallback((msg: WireMessage) => {
@@ -196,20 +273,14 @@ export function MultiplayerArena() {
     bcRef.current?.postMessage(msg);
   }, []);
 
-  // Setup local race board when a new match starts
+  // Setup local empty race board when a new match starts (mines populate on first click)
   const initRaceBoardForMatch = useCallback((m: MatchConfig) => {
     const cfg = DIFFICULTIES[m.difficulty];
     const empty = createEmptyBoard(cfg.rows, cfg.cols);
-    const populated = populateMines(
-      empty,
-      cfg.mines,
-      m.seed,
-      m.startRow,
-      m.startCol
-    );
-    setBoard(populated);
-    setBoard3BV(calculate3BV(populated));
-    setRaceInitialized(true);
+    setBoard(empty);
+    setBoard3BV(0);
+    board3BVRef.current = 0;
+    setRaceInitialized(false);
     setLocalStatus("idle");
     setElapsedSec(0);
     matchStartMsRef.current = null;
@@ -296,7 +367,6 @@ export function MultiplayerArena() {
                   }
                 : p
             );
-            // Check if all players in race are done
             const allDone =
               playersRef.current.length > 0 &&
               playersRef.current.every(
@@ -317,15 +387,24 @@ export function MultiplayerArena() {
             ) {
               return;
             }
+            const now = Date.now();
             const actor = playersRef.current.find((p) => p.id === msg.playerId);
-            if (!actor || (actor.stunUntil && actor.stunUntil > Date.now())) {
+            if (!actor || (actor.stunUntil && actor.stunUntil > now)) {
               return;
             }
 
             let currentBoard = coopBoardRef.current;
             const cfg = DIFFICULTIES[settingsRef.current.difficulty];
+            const targetCell = currentBoard[msg.row]?.[msg.col];
+            if (!targetCell) return;
 
-            if (!coopInitRef.current && msg.action === "reveal") {
+            // Only initialize mines and start the shared clock on the first valid unflagged reveal
+            if (
+              !coopInitRef.current &&
+              msg.action === "reveal" &&
+              !targetCell.isFlagged &&
+              !targetCell.isRevealed
+            ) {
               currentBoard = populateMines(
                 currentBoard,
                 cfg.mines,
@@ -334,23 +413,33 @@ export function MultiplayerArena() {
                 msg.col
               );
               coopInitRef.current = true;
-              matchStartMsRef.current = Date.now();
+              matchStartMsRef.current = now;
+              matchRef.current = {
+                ...matchRef.current,
+                startedAt: now,
+              };
             }
 
             if (msg.action === "flag") {
               const res = toggleFlag(currentBoard, msg.row, msg.col, msg.playerId);
               coopBoardRef.current = res.board;
-              playersRef.current = playersRef.current.map((p) =>
-                p.id === msg.playerId
-                  ? {
-                      ...p,
-                      flagsCount: Math.max(
-                        0,
-                        p.flagsCount + (res.flagged ? 1 : -1)
-                      ),
-                    }
-                  : p
-              );
+              if (res.changed) {
+                if (msg.playerId === myIdRef.current) {
+                  if (res.flagged) sound.playFlag();
+                  else sound.playUnflag();
+                }
+                playersRef.current = playersRef.current.map((p) =>
+                  p.id === msg.playerId
+                    ? {
+                        ...p,
+                        flagsCount: Math.max(
+                          0,
+                          p.flagsCount + (res.flagged ? 1 : -1)
+                        ),
+                      }
+                    : p
+                );
+              }
             } else {
               const res =
                 msg.action === "chord"
@@ -365,11 +454,20 @@ export function MultiplayerArena() {
                   : 0;
 
               if (res.hitMine) {
+                if (msg.playerId === myIdRef.current) {
+                  sound.playMine();
+                }
                 const stunUntil = Date.now() + 3000;
                 playersRef.current = playersRef.current.map((p) =>
                   p.id === msg.playerId
-                    ? { ...p, minesHit: p.minesHit + 1, stunUntil, status: "stunned" }
-                    : p
+                    ? {
+                        ...p,
+                        minesHit: p.minesHit + 1,
+                        stunUntil,
+                        status: "stunned",
+                        progress: pct,
+                      }
+                    : { ...p, progress: pct }
                 );
                 const sysMsg: ChatMessage = {
                   id: generateId("chat"),
@@ -386,28 +484,61 @@ export function MultiplayerArena() {
                   type: "chat",
                   message: sysMsg,
                 });
+
+                // Schedule stun expiry cleanup so leaderboard does not stay stuck on "Stunned"
+                const stunnedPlayerId = msg.playerId;
+                const timer = setTimeout(() => {
+                  stunExpiryTimersRef.current.delete(timer);
+                  if (!isHostRef.current || phaseRef.current !== "playing") return;
+                  let changed = false;
+                  playersRef.current = playersRef.current.map((p) => {
+                    if (
+                      p.id === stunnedPlayerId &&
+                      p.status === "stunned" &&
+                      p.stunUntil &&
+                      p.stunUntil <= Date.now()
+                    ) {
+                      changed = true;
+                      return { ...p, status: "playing", stunUntil: null };
+                    }
+                    return p;
+                  });
+                  if (changed) {
+                    syncHostState();
+                  }
+                }, 3050);
+                stunExpiryTimersRef.current.add(timer);
               } else {
+                if (res.revealedCount > 0 && msg.playerId === myIdRef.current && !res.won) {
+                  if (msg.action === "chord") sound.playChord();
+                  else sound.playReveal();
+                }
                 playersRef.current = playersRef.current.map((p) =>
                   p.id === msg.playerId
                     ? {
                         ...p,
                         revealedCount: p.revealedCount + res.revealedCount,
                         progress: pct,
-                        status: res.won ? "won" : "playing",
+                        status: p.status === "stunned" ? "stunned" : "playing",
                       }
-                    : { ...p, progress: pct, status: res.won ? "won" : p.status }
+                    : { ...p, progress: pct }
                 );
-                if (res.won) {
-                  phaseRef.current = "finished";
-                  const elapsed = matchStartMsRef.current
-                    ? Date.now() - matchStartMsRef.current
-                    : 0;
-                  playersRef.current = playersRef.current.map((p) => ({
-                    ...p,
-                    status: "won",
-                    finishTimeMs: elapsed,
-                  }));
-                }
+              }
+
+              // Always check win even if res.hitMine was also true on a chord
+              if (res.won) {
+                sound.playWin();
+                phaseRef.current = "finished";
+                const elapsed = matchStartMsRef.current
+                  ? Date.now() - matchStartMsRef.current
+                  : 0;
+                playersRef.current = playersRef.current.map((p) => ({
+                  ...p,
+                  status: "won",
+                  stunUntil: null,
+                  progress: 100,
+                  finishTimeMs: elapsed,
+                }));
               }
             }
             syncHostState();
@@ -458,6 +589,7 @@ export function MultiplayerArena() {
         switch (msg.type) {
           case "room_full": {
             setConnStatus("error");
+            setConnecting(false);
             setConnError(`Room is full (max ${MAX_PLAYERS} players).`);
             break;
           }
@@ -468,20 +600,34 @@ export function MultiplayerArena() {
             setPlayers(msg.players);
 
             const prevMatchId = matchRef.current?.seed;
+            const prevPhase = prevPhaseRef.current;
+            prevPhaseRef.current = msg.phase;
             matchRef.current = msg.match;
             setMatch(msg.match);
 
+            const myPlayer = msg.players.find((p) => p.id === myIdRef.current);
+            const myMinesHit = myPlayer?.minesHit ?? 0;
+            if (
+              msg.settings.mode === "coop" &&
+              myMinesHit > prevMyMinesHitRef.current
+            ) {
+              sound.playMine();
+            }
+            prevMyMinesHitRef.current = myMinesHit;
+
             if (msg.settings.mode === "coop") {
+              if (prevPhase === "playing" && msg.phase === "finished") {
+                sound.playWin();
+              }
               if (msg.coopBoard) {
                 setBoard(msg.coopBoard);
               } else {
                 const cfg = DIFFICULTIES[msg.settings.difficulty];
                 setBoard(createEmptyBoard(cfg.rows, cfg.cols));
               }
-              if (msg.coopInitialized && matchStartMsRef.current === null && msg.match) {
+              if (msg.coopInitialized && msg.match && msg.match.startedAt > 0) {
                 matchStartMsRef.current = msg.match.startedAt;
-              }
-              if (!msg.coopInitialized) {
+              } else {
                 matchStartMsRef.current = null;
                 setElapsedSec(0);
               }
@@ -496,6 +642,8 @@ export function MultiplayerArena() {
               setBoard(createEmptyBoard(cfg.rows, cfg.cols));
               setLocalStatus("idle");
               setRaceInitialized(false);
+              setBoard3BV(0);
+              board3BVRef.current = 0;
               setElapsedSec(0);
               matchStartMsRef.current = null;
             }
@@ -519,48 +667,82 @@ export function MultiplayerArena() {
     [appendChat, broadcastFromHost, initRaceBoardForMatch, syncHostState]
   );
 
-  // Cleanup connections on unmount or leave
+  // Leave room cleanly: send leave packet first, then delay transport teardown ~80ms
   const leaveRoom = useCallback(() => {
-    if (!isHostRef.current && inRoom) {
+    clearStunTimers();
+
+    const shouldSendLeave = !isHostRef.current && inRoom;
+    if (shouldSendLeave) {
       sendToHost({
         msgId: generateId("m"),
         type: "leave",
         playerId: myIdRef.current,
       });
     }
-    peerRef.current?.destroy();
+
+    const peerToDestroy = peerRef.current;
+    const bcToClose = bcRef.current;
     peerRef.current = null;
     hostConnRef.current = null;
     guestConnsRef.current.clear();
-    bcRef.current?.close();
     bcRef.current = null;
+
+    if (leaveDestroyTimerRef.current) {
+      clearTimeout(leaveDestroyTimerRef.current);
+    }
+    if (shouldSendLeave) {
+      leaveDestroyTimerRef.current = setTimeout(() => {
+        leaveDestroyTimerRef.current = null;
+        peerToDestroy?.destroy();
+        bcToClose?.close();
+      }, 80);
+    } else {
+      peerToDestroy?.destroy();
+      bcToClose?.close();
+    }
+
+    coopBoardRef.current = null;
+    coopInitRef.current = false;
+    prevPhaseRef.current = "lobby";
+    prevMyMinesHitRef.current = 0;
+    matchStartMsRef.current = null;
+
+    const cfg = DIFFICULTIES[settingsRef.current.difficulty];
+    setBoard(createEmptyBoard(cfg.rows, cfg.cols));
+    setElapsedSec(0);
+    setLocalStatus("idle");
+    setRaceInitialized(false);
+    setBoard3BV(0);
+    board3BVRef.current = 0;
 
     setInRoom(false);
     setIsHost(false);
     isHostRef.current = false;
+    setConnecting(false);
     setConnStatus("disconnected");
     setConnError(null);
     setPlayers([]);
+    playersRef.current = [];
     setChat([]);
+    setUnreadChat(0);
     setMatch(null);
     matchRef.current = null;
     setPhase("lobby");
     phaseRef.current = "lobby";
-  }, [inRoom, sendToHost]);
-
-  useEffect(() => {
-    return () => {
-      peerRef.current?.destroy();
-      bcRef.current?.close();
-    };
-  }, []);
+  }, [clearStunTimers, inRoom, sendToHost]);
 
   // Create a new multiplayer room (Host)
-  const createRoom = async () => {
+  const createRoomRef = useRef<((attempt?: number) => Promise<void>) | null>(null);
+  const createRoom = useCallback(async (attempt = 0) => {
+    if (connecting && attempt === 0) return;
+    destroyConnections();
+    clearStunTimers();
+
     const cleanName = nickname.trim() || "Host";
     localStorage.setItem("msmp_nickname", cleanName);
     const code = generateRoomCode();
 
+    setConnecting(true);
     setConnStatus("connecting");
     setConnError(null);
     setRoomCode(code);
@@ -590,6 +772,16 @@ export function MultiplayerArena() {
     setPlayers([hostPlayer]);
     setPhase("lobby");
     phaseRef.current = "lobby";
+    prevPhaseRef.current = "lobby";
+    prevMyMinesHitRef.current = 0;
+    coopBoardRef.current = null;
+    coopInitRef.current = false;
+    setElapsedSec(0);
+    setLocalStatus("idle");
+    setRaceInitialized(false);
+    setBoard3BV(0);
+    board3BVRef.current = 0;
+    matchStartMsRef.current = null;
 
     const cfg = DIFFICULTIES[settingsRef.current.difficulty];
     setBoard(createEmptyBoard(cfg.rows, cfg.cols));
@@ -599,11 +791,12 @@ export function MultiplayerArena() {
       senderId: "system",
       senderName: "System",
       senderColor: "#10b981",
-      text: `Room ${code} created. Share the invite link for 8+ players!`,
+      text: `Room ${code} created. Share the invite link for up to ${MAX_PLAYERS} players!`,
       timestamp: Date.now(),
       system: true,
     };
     setChat([sysMsg]);
+    setUnreadChat(0);
 
     // BroadcastChannel for local multi-tab testing
     const bc = new BroadcastChannel(`msmp-channel-${code}`);
@@ -617,6 +810,7 @@ export function MultiplayerArena() {
 
       peer.on("open", () => {
         setConnStatus("connected");
+        setConnecting(false);
       });
 
       peer.on("connection", (conn) => {
@@ -638,26 +832,60 @@ export function MultiplayerArena() {
       });
 
       peer.on("error", (err) => {
-        console.error("PeerJS host error:", err);
+        const peerErrType = (err as { type?: string })?.type;
+        if (peerErrType === "unavailable-id" && attempt < 2) {
+          void createRoomRef.current?.(attempt + 1);
+          return;
+        }
         setConnStatus("error");
-        setConnError("WebRTC signaling error. Local tabs still work.");
+        setConnecting(false);
+        setConnError(
+          peerErrType === "unavailable-id"
+            ? "Room ID was already taken. Leave and create a new room to retry."
+            : "WebRTC signaling error. Same-browser tabs still work."
+        );
       });
     } catch {
       setConnStatus("error");
+      setConnecting(false);
       setConnError("Could not initialize WebRTC.");
     }
-  };
+  }, [clearStunTimers, connecting, destroyConnections, handleWireMessage, nickname]);
+
+  useEffect(() => {
+    createRoomRef.current = createRoom;
+  }, [createRoom]);
 
   // Join an existing room (Guest)
   const joinRoom = async (codeOverride?: string) => {
+    if (connecting) return;
     const cleanCode = (codeOverride ?? joinCode).trim().toUpperCase();
     if (cleanCode.length < 4) {
       setConnError("Enter a valid 6-character room code.");
       return;
     }
+
+    destroyConnections();
+    clearStunTimers();
+
     const cleanName = nickname.trim() || `Player${Math.floor(Math.random() * 90 + 10)}`;
     localStorage.setItem("msmp_nickname", cleanName);
 
+    // Reset board & match state before connecting
+    const cfg = DIFFICULTIES[settingsRef.current.difficulty];
+    setBoard(createEmptyBoard(cfg.rows, cfg.cols));
+    setLocalStatus("idle");
+    setRaceInitialized(false);
+    setBoard3BV(0);
+    board3BVRef.current = 0;
+    setElapsedSec(0);
+    matchStartMsRef.current = null;
+    coopBoardRef.current = null;
+    coopInitRef.current = false;
+    prevPhaseRef.current = "lobby";
+    prevMyMinesHitRef.current = 0;
+
+    setConnecting(true);
     setConnStatus("connecting");
     setConnError(null);
     setRoomCode(cleanCode);
@@ -665,6 +893,8 @@ export function MultiplayerArena() {
     setIsHost(false);
     isHostRef.current = false;
     setInRoom(true);
+    setChat([]);
+    setUnreadChat(0);
 
     const bc = new BroadcastChannel(`msmp-channel-${cleanCode}`);
     bc.onmessage = (ev) => handleWireMessage(ev.data as WireMessage);
@@ -688,6 +918,7 @@ export function MultiplayerArena() {
 
         conn.on("open", () => {
           setConnStatus("connected");
+          setConnecting(false);
           safeSend(conn, {
             msgId: generateId("m"),
             type: "join",
@@ -701,22 +932,30 @@ export function MultiplayerArena() {
 
         conn.on("close", () => {
           setConnStatus("error");
+          setConnecting(false);
           setConnError("Host disconnected.");
         });
 
         conn.on("error", () => {
           setConnStatus("error");
+          setConnecting(false);
           setConnError("Failed to connect to room host.");
         });
       });
 
       peer.on("error", (err) => {
-        console.error("PeerJS guest error:", err);
+        const peerErrType = (err as { type?: string })?.type;
         setConnStatus("error");
-        setConnError("Room not found or WebRTC unavailable.");
+        setConnecting(false);
+        setConnError(
+          peerErrType === "peer-unavailable"
+            ? `Room ${cleanCode} not found. Check the code and try again.`
+            : "Room not found or WebRTC unavailable."
+        );
       });
     } catch {
       setConnStatus("error");
+      setConnecting(false);
       setConnError("Could not initialize WebRTC.");
     }
   };
@@ -724,6 +963,8 @@ export function MultiplayerArena() {
   // Host starts or restarts a match
   const startMatch = useCallback(() => {
     if (!isHostRef.current) return;
+    clearStunTimers();
+
     const cfg = DIFFICULTIES[settingsRef.current.difficulty];
     const startRow = Math.floor(Math.random() * cfg.rows);
     const startCol = Math.floor(Math.random() * cfg.cols);
@@ -733,7 +974,8 @@ export function MultiplayerArena() {
       mode: settingsRef.current.mode,
       startRow,
       startCol,
-      startedAt: Date.now(),
+      // In Co-op, startedAt is set when the first valid reveal happens
+      startedAt: settingsRef.current.mode === "coop" ? 0 : Date.now(),
     };
 
     matchRef.current = newMatch;
@@ -761,7 +1003,7 @@ export function MultiplayerArena() {
     }
 
     syncHostState();
-  }, [initRaceBoardForMatch, syncHostState]);
+  }, [clearStunTimers, initRaceBoardForMatch, syncHostState]);
 
   const changeSettings = (partial: Partial<RoomSettings>) => {
     if (!isHostRef.current) return;
@@ -770,9 +1012,36 @@ export function MultiplayerArena() {
     if (partial.difficulty === "expert" && tileSize > 26) {
       setTileSize(24);
     }
+
     if (phaseRef.current !== "playing") {
       const cfg = DIFFICULTIES[settingsRef.current.difficulty];
       setBoard(createEmptyBoard(cfg.rows, cfg.cols));
+      coopBoardRef.current = null;
+      coopInitRef.current = false;
+      setElapsedSec(0);
+      setLocalStatus("idle");
+      setRaceInitialized(false);
+      setBoard3BV(0);
+      board3BVRef.current = 0;
+      matchStartMsRef.current = null;
+
+      if (phaseRef.current === "finished") {
+        phaseRef.current = "lobby";
+        setPhase("lobby");
+        matchRef.current = null;
+        setMatch(null);
+        playersRef.current = playersRef.current.map((p) => ({
+          ...p,
+          status: "lobby",
+          progress: 0,
+          revealedCount: 0,
+          flagsCount: 0,
+          minesHit: 0,
+          finishTimeMs: null,
+          threeBvPerSec: null,
+          stunUntil: null,
+        }));
+      }
     }
     syncHostState();
   };
@@ -782,18 +1051,28 @@ export function MultiplayerArena() {
     if (phase !== "playing" || localStatus === "won" || localStatus === "lost") {
       return;
     }
+
+    const clickedCell = board[row]?.[col];
+    if (!clickedCell) return;
+
     let currentBoard = board;
+    let active3BV = board3BVRef.current;
+
     if (!raceInitialized && match) {
+      // Do not initialize or start timer if clicking a flagged cell
+      if (isChord || clickedCell.isFlagged) return;
+
+      const cfg = DIFFICULTIES[match.difficulty];
       currentBoard = populateMines(
-        createEmptyBoard(
-          DIFFICULTIES[match.difficulty].rows,
-          DIFFICULTIES[match.difficulty].cols
-        ),
-        DIFFICULTIES[match.difficulty].mines,
+        board,
+        cfg.mines,
         match.seed,
-        match.startRow,
-        match.startCol
+        row,
+        col
       );
+      active3BV = calculate3BV(currentBoard);
+      board3BVRef.current = active3BV;
+      setBoard3BV(active3BV);
       setRaceInitialized(true);
     }
 
@@ -833,37 +1112,26 @@ export function MultiplayerArena() {
         ? Date.now() - matchStartMsRef.current
         : 0;
       const secs = Math.max(0.1, finishTimeMs / 1000);
-      threeBvPerSec = Number((board3BV / secs).toFixed(2));
+      threeBvPerSec = Number((active3BV / secs).toFixed(2));
     } else if (res.revealedCount > 0) {
       if (isChord) sound.playChord();
       else sound.playReveal();
     }
 
-    if (isHostRef.current) {
-      handleWireMessage({
-        msgId: generateId("m"),
-        type: "race_progress",
-        playerId: myIdRef.current,
-        progress: pct,
-        revealedCount: stats.revealedSafe,
-        flagsCount: stats.flagsPlaced,
-        status: nextStatus,
-        finishTimeMs,
-        threeBvPerSec,
-      });
-    } else {
-      sendToHost({
-        msgId: generateId("m"),
-        type: "race_progress",
-        playerId: myIdRef.current,
-        progress: pct,
-        revealedCount: stats.revealedSafe,
-        flagsCount: stats.flagsPlaced,
-        status: nextStatus,
-        finishTimeMs,
-        threeBvPerSec,
-      });
-    }
+    const progressMsg: WireMessage = {
+      msgId: generateId("m"),
+      type: "race_progress",
+      playerId: myIdRef.current,
+      progress: pct,
+      revealedCount: stats.revealedSafe,
+      flagsCount: stats.flagsPlaced,
+      status: nextStatus,
+      finishTimeMs,
+      threeBvPerSec,
+    };
+
+    if (isHostRef.current) handleWireMessage(progressMsg);
+    else sendToHost(progressMsg);
   };
 
   const handleRaceFlag = (row: number, col: number) => {
@@ -871,6 +1139,8 @@ export function MultiplayerArena() {
       return;
     }
     const res = toggleFlag(board, row, col, myIdRef.current);
+    if (!res.changed) return;
+
     setBoard(res.board);
     if (res.flagged) sound.playFlag();
     else sound.playUnflag();
@@ -881,6 +1151,10 @@ export function MultiplayerArena() {
         ? Math.round((stats.revealedSafe / stats.totalSafe) * 100)
         : 0;
 
+    // Keep "idle" status when flagging before first reveal
+    const reportedStatus: PlayerInfo["status"] =
+      localStatus === "idle" ? "lobby" : localStatus;
+
     const msg: WireMessage = {
       msgId: generateId("m"),
       type: "race_progress",
@@ -888,7 +1162,7 @@ export function MultiplayerArena() {
       progress: pct,
       revealedCount: stats.revealedSafe,
       flagsCount: stats.flagsPlaced,
-      status: localStatus === "idle" ? "playing" : localStatus,
+      status: reportedStatus,
       finishTimeMs: null,
       threeBvPerSec: null,
     };
@@ -896,9 +1170,23 @@ export function MultiplayerArena() {
     else sendToHost(msg);
   };
 
+  // Derived stats
+  const diffCfg = DIFFICULTIES[settings.difficulty];
+  const boardStats = useMemo(() => countBoardStats(board), [board]);
+  const remainingMines =
+    diffCfg.mines - boardStats.flagsPlaced - boardStats.minesExploded;
+  const me = players.find((p) => p.id === myId);
+  const isStunned = Boolean(me?.stunUntil && me.stunUntil > nowMs);
+  const stunRemaining = me?.stunUntil
+    ? Math.max(0, Math.ceil((me.stunUntil - nowMs) / 1000))
+    : 0;
+
   // Unified board action callbacks
   const onCellReveal = (row: number, col: number) => {
     if (settings.mode === "coop") {
+      if (phase !== "playing" || isStunned) return;
+      const cell = board[row]?.[col];
+      if (!cell || cell.isRevealed || cell.isFlagged) return;
       const msg: WireMessage = {
         msgId: generateId("m"),
         type: "coop_action",
@@ -907,9 +1195,12 @@ export function MultiplayerArena() {
         row,
         col,
       };
-      sound.playReveal();
-      if (isHostRef.current) handleWireMessage(msg);
-      else sendToHost(msg);
+      if (isHostRef.current) {
+        handleWireMessage(msg);
+      } else {
+        sound.playReveal();
+        sendToHost(msg);
+      }
     } else {
       handleRaceReveal(row, col, false);
     }
@@ -917,6 +1208,7 @@ export function MultiplayerArena() {
 
   const onCellChord = (row: number, col: number) => {
     if (settings.mode === "coop") {
+      if (phase !== "playing" || isStunned) return;
       const msg: WireMessage = {
         msgId: generateId("m"),
         type: "coop_action",
@@ -925,9 +1217,12 @@ export function MultiplayerArena() {
         row,
         col,
       };
-      sound.playChord();
-      if (isHostRef.current) handleWireMessage(msg);
-      else sendToHost(msg);
+      if (isHostRef.current) {
+        handleWireMessage(msg);
+      } else {
+        sound.playChord();
+        sendToHost(msg);
+      }
     } else {
       handleRaceReveal(row, col, true);
     }
@@ -935,6 +1230,9 @@ export function MultiplayerArena() {
 
   const onCellFlag = (row: number, col: number) => {
     if (settings.mode === "coop") {
+      if (phase !== "playing" || isStunned) return;
+      const cell = board[row]?.[col];
+      if (!cell || cell.isRevealed) return;
       const msg: WireMessage = {
         msgId: generateId("m"),
         type: "coop_action",
@@ -943,9 +1241,13 @@ export function MultiplayerArena() {
         row,
         col,
       };
-      sound.playFlag();
-      if (isHostRef.current) handleWireMessage(msg);
-      else sendToHost(msg);
+      if (isHostRef.current) {
+        handleWireMessage(msg);
+      } else {
+        if (cell.isFlagged) sound.playUnflag();
+        else sound.playFlag();
+        sendToHost(msg);
+      }
     } else {
       handleRaceFlag(row, col);
     }
@@ -971,12 +1273,12 @@ export function MultiplayerArena() {
     e.preventDefault();
     const text = chatInput.trim();
     if (!text) return;
-    const me = players.find((p) => p.id === myIdRef.current);
+    const currentMe = players.find((p) => p.id === myIdRef.current);
     const chatMsg: ChatMessage = {
       id: generateId("chat"),
       senderId: myIdRef.current,
-      senderName: me?.name || nickname || "Player",
-      senderColor: me?.color || "#3b82f6",
+      senderName: currentMe?.name || nickname || "Player",
+      senderColor: currentMe?.color || "#3b82f6",
       text: text.slice(0, 200),
       timestamp: Date.now(),
     };
@@ -997,25 +1299,37 @@ export function MultiplayerArena() {
     }
   };
 
-  const copyInviteLink = () => {
+  const copyInviteLink = async () => {
     if (typeof window === "undefined") return;
     const url = `${window.location.origin}/?room=${roomCode}`;
-    navigator.clipboard.writeText(url).then(() => {
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2000);
-    });
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        setCopiedLink(true);
+        if (copyLinkTimerRef.current) clearTimeout(copyLinkTimerRef.current);
+        copyLinkTimerRef.current = setTimeout(() => setCopiedLink(false), 2000);
+      }
+    } catch {
+      // Ignore clipboard permission failure
+    }
   };
 
-  // Derived stats
-  const diffCfg = DIFFICULTIES[settings.difficulty];
-  const boardStats = useMemo(() => countBoardStats(board), [board]);
-  const remainingMines =
-    diffCfg.mines - boardStats.flagsPlaced - boardStats.minesExploded;
-  const me = players.find((p) => p.id === myId);
-  const isStunned = Boolean(me?.stunUntil && me.stunUntil > nowMs);
-  const stunRemaining = me?.stunUntil
-    ? Math.max(0, Math.ceil((me.stunUntil - nowMs) / 1000))
-    : 0;
+  const handleProfileName = useCallback((name: string) => {
+    setNickname((prev) => (prev.trim() ? prev : name));
+  }, []);
+
+  const currentRoomSummary = useMemo(
+    () =>
+      inRoom
+        ? {
+            roomCode,
+            difficulty: settings.difficulty,
+            mode: settings.mode,
+            playerCount: players.length,
+          }
+        : null,
+    [inRoom, roomCode, settings.difficulty, settings.mode, players.length]
+  );
 
   const playerColorsMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -1031,7 +1345,6 @@ export function MultiplayerArena() {
     [players, settings.mode, myId]
   );
 
-  // Sort leaderboard: won (by fastest finishTimeMs), then playing (by highest progress), then lost
   const sortedPlayers = useMemo(() => {
     return [...players].sort((a, b) => {
       const rank = (s: PlayerInfo["status"]) =>
@@ -1055,224 +1368,276 @@ export function MultiplayerArena() {
     return "🙂";
   }, [localStatus, isStunned, settings.mode, phase, isPressingCell]);
 
+  const isDark = theme === "dark";
+  const mutedText = isDark ? "text-slate-400" : "text-slate-600";
+
   // ---------------- LOBBY ENTRY SCREEN (MULTIPLAYER ONLY) ----------------
   if (!inRoom) {
     return (
       <div
-        className={`min-h-screen flex flex-col items-center justify-center p-4 transition-colors ${
-          theme === "dark"
-            ? "bg-[#1b2025] text-slate-100"
-            : "bg-[#e5e7eb] text-slate-900"
+        className={`min-h-screen flex flex-col items-center justify-center p-4 sm:p-6 transition-colors ${
+          isDark
+            ? "bg-[#151a20] text-slate-100"
+            : "bg-slate-100 text-slate-900"
         }`}
       >
         <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-5 items-start">
           <div
-            className={`w-full rounded-xl border p-6 sm:p-8 shadow-2xl ${
-              theme === "dark"
-                ? "bg-[#242a31] border-[#38414b]"
+            className={`w-full rounded-2xl border p-6 sm:p-8 shadow-xl ${
+              isDark
+                ? "bg-[#1e242b] border-[#303944]"
                 : "bg-white border-slate-300"
             }`}
           >
-          <div className="flex items-center justify-between mb-6">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-2xl">
-                💣
-              </div>
-              <div>
-                <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight">
-                  Minesweeper Multiplayer
-                </h1>
-                <p className="text-xs sm:text-sm opacity-75">
-                  Classic Minesweeper.online rules · 8–16 Player Rooms
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-              className="p-2 rounded-lg border border-current/15 hover:bg-current/10 transition"
-              title="Toggle Dark / Light Theme"
-            >
-              {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
-            </button>
-          </div>
-
-          <div className="space-y-5">
-            <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider opacity-75 mb-1.5">
-                Your Nickname
-              </label>
-              <input
-                type="text"
-                maxLength={18}
-                value={nickname}
-                onChange={(e) => setNickname(e.target.value)}
-                placeholder="e.g. rohith24576 or Sreeram5678"
-                className={`w-full px-3.5 py-2.5 rounded-lg border text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
-                  theme === "dark"
-                    ? "bg-[#1a1f24] border-[#3a434d] text-white"
-                    : "bg-slate-50 border-slate-300 text-slate-900"
-                }`}
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {/* Create Room Card */}
-              <div
-                className={`rounded-lg border p-4 flex flex-col justify-between ${
-                  theme === "dark"
-                    ? "bg-[#1e2329] border-[#363f48]"
-                    : "bg-slate-50 border-slate-200"
-                }`}
-              >
+            <div className="flex items-center justify-between gap-3 mb-6">
+              <div className="flex items-center gap-3">
+                <div
+                  className={`w-11 h-11 rounded-xl border flex items-center justify-center text-2xl shrink-0 ${
+                    isDark
+                      ? "bg-emerald-500/15 border-emerald-500/30"
+                      : "bg-emerald-50 border-emerald-200"
+                  }`}
+                >
+                  💣
+                </div>
                 <div>
-                  <h2 className="font-bold text-sm mb-3 flex items-center gap-2">
-                    <Crown size={16} className="text-amber-400" />
-                    Create Room (Up to 16)
-                  </h2>
+                  <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight">
+                    Minesweeper Multiplayer
+                  </h1>
+                  <p className={`text-xs sm:text-sm ${mutedText}`}>
+                    Competitive Race &amp; Co-op · Up to {MAX_PLAYERS} Players per Room
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTheme(isDark ? "light" : "dark")}
+                className={`p-2 rounded-lg border transition ${
+                  isDark
+                    ? "border-slate-700 hover:bg-slate-800 text-slate-200"
+                    : "border-slate-300 hover:bg-slate-100 text-slate-700"
+                }`}
+                title="Toggle Dark / Light Theme"
+                aria-label="Toggle Dark / Light Theme"
+              >
+                {isDark ? <Sun size={18} /> : <Moon size={18} />}
+              </button>
+            </div>
 
-                  <div className="space-y-2.5 mb-4">
-                    <div>
-                      <span className="text-[11px] uppercase font-semibold opacity-70 block mb-1">
-                        Difficulty
-                      </span>
-                      <div className="grid grid-cols-3 gap-1">
-                        {(["easy", "intermediate", "expert"] as DifficultyKey[]).map(
-                          (d) => (
-                            <button
-                              key={d}
-                              type="button"
-                              onClick={() =>
-                                setSettings((s) => {
-                                  const next = { ...s, difficulty: d };
-                                  settingsRef.current = next;
-                                  return next;
-                                })
-                              }
-                              className={`py-1.5 px-1 rounded text-xs font-semibold transition ${
-                                settings.difficulty === d
-                                  ? "bg-emerald-600 text-white"
-                                  : "bg-current/5 hover:bg-current/10"
-                              }`}
-                            >
-                              {DIFFICULTIES[d].shortLabel}
-                            </button>
-                          )
-                        )}
+            <div className="space-y-5">
+              <div>
+                <label
+                  htmlFor="nickname-input"
+                  className={`block text-xs font-bold uppercase tracking-wider mb-1.5 ${mutedText}`}
+                >
+                  Your Nickname
+                </label>
+                <input
+                  id="nickname-input"
+                  type="text"
+                  maxLength={18}
+                  value={nickname}
+                  onChange={(e) => setNickname(e.target.value)}
+                  placeholder="Enter your display name"
+                  className={`w-full px-3.5 py-2.5 rounded-lg border text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+                    isDark
+                      ? "bg-[#151a20] border-[#303944] text-white placeholder:text-slate-500"
+                      : "bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400"
+                  }`}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {/* Create Room Card */}
+                <div
+                  className={`rounded-xl border p-4 flex flex-col justify-between ${
+                    isDark
+                      ? "bg-[#151a20] border-[#2b333d]"
+                      : "bg-slate-50 border-slate-200"
+                  }`}
+                >
+                  <div>
+                    <h2 className="font-bold text-sm mb-3 flex items-center gap-2">
+                      <Crown
+                        size={16}
+                        className={isDark ? "text-amber-400" : "text-amber-600"}
+                      />
+                      Create Room
+                    </h2>
+
+                    <div className="space-y-3 mb-4">
+                      <div>
+                        <span
+                          className={`text-[11px] uppercase font-bold block mb-1.5 ${mutedText}`}
+                        >
+                          Difficulty
+                        </span>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {(["easy", "intermediate", "expert"] as DifficultyKey[]).map(
+                            (d) => (
+                              <button
+                                key={d}
+                                type="button"
+                                onClick={() =>
+                                  setSettings((s) => {
+                                    const next = { ...s, difficulty: d };
+                                    settingsRef.current = next;
+                                    return next;
+                                  })
+                                }
+                                className={`py-1.5 px-1 rounded-md text-xs font-semibold transition ${
+                                  settings.difficulty === d
+                                    ? "bg-emerald-600 text-white shadow-sm"
+                                    : isDark
+                                      ? "bg-slate-800 hover:bg-slate-700 text-slate-200"
+                                      : "bg-white border border-slate-300 hover:bg-slate-100 text-slate-800"
+                                }`}
+                              >
+                                {DIFFICULTIES[d].shortLabel}
+                              </button>
+                            )
+                          )}
+                        </div>
+                        <p className={`text-[11px] mt-1.5 ${mutedText}`}>
+                          {DIFFICULTIES[settings.difficulty].cols}×
+                          {DIFFICULTIES[settings.difficulty].rows} ·{" "}
+                          {DIFFICULTIES[settings.difficulty].mines} mines
+                        </p>
                       </div>
-                      <p className="text-[11px] opacity-65 mt-1">
-                        {DIFFICULTIES[settings.difficulty].cols}×
-                        {DIFFICULTIES[settings.difficulty].rows} ·{" "}
-                        {DIFFICULTIES[settings.difficulty].mines} mines
-                      </p>
-                    </div>
 
-                    <div>
-                      <span className="text-[11px] uppercase font-semibold opacity-70 block mb-1">
-                        Multiplayer Mode
-                      </span>
-                      <div className="grid grid-cols-2 gap-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSettings((s) => {
-                              const next = { ...s, mode: "race" as const };
-                              settingsRef.current = next;
-                              return next;
-                            })
-                          }
-                          className={`py-1.5 px-2 rounded text-xs font-semibold transition ${
-                            settings.mode === "race"
-                              ? "bg-blue-600 text-white"
-                              : "bg-current/5 hover:bg-current/10"
-                          }`}
+                      <div>
+                        <span
+                          className={`text-[11px] uppercase font-bold block mb-1.5 ${mutedText}`}
                         >
-                          Race (Same Seed)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSettings((s) => {
-                              const next = { ...s, mode: "coop" as const };
-                              settingsRef.current = next;
-                              return next;
-                            })
-                          }
-                          className={`py-1.5 px-2 rounded text-xs font-semibold transition ${
-                            settings.mode === "coop"
-                              ? "bg-blue-600 text-white"
-                              : "bg-current/5 hover:bg-current/10"
-                          }`}
-                        >
-                          Co-op (Shared)
-                        </button>
+                          Mode
+                        </span>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSettings((s) => {
+                                const next = { ...s, mode: "race" as const };
+                                settingsRef.current = next;
+                                return next;
+                              })
+                            }
+                            className={`py-1.5 px-2 rounded-md text-xs font-semibold transition ${
+                              settings.mode === "race"
+                                ? "bg-sky-600 text-white shadow-sm"
+                                : isDark
+                                  ? "bg-slate-800 hover:bg-slate-700 text-slate-200"
+                                  : "bg-white border border-slate-300 hover:bg-slate-100 text-slate-800"
+                            }`}
+                          >
+                            Race (Same Seed)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSettings((s) => {
+                                const next = { ...s, mode: "coop" as const };
+                                settingsRef.current = next;
+                                return next;
+                              })
+                            }
+                            className={`py-1.5 px-2 rounded-md text-xs font-semibold transition ${
+                              settings.mode === "coop"
+                                ? "bg-sky-600 text-white shadow-sm"
+                                : isDark
+                                  ? "bg-slate-800 hover:bg-slate-700 text-slate-200"
+                                  : "bg-white border border-slate-300 hover:bg-slate-100 text-slate-800"
+                            }`}
+                          >
+                            Co-op (Shared)
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
+
+                  <button
+                    type="button"
+                    disabled={connecting}
+                    onClick={() => void createRoom(0)}
+                    className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-sm transition flex items-center justify-center gap-2 shadow"
+                  >
+                    <Play size={16} />
+                    {connecting ? "Creating Room..." : "Create Room"}
+                  </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={createRoom}
-                  className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm transition flex items-center justify-center gap-2 shadow"
+                {/* Join Room Card */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void joinRoom();
+                  }}
+                  className={`rounded-xl border p-4 flex flex-col justify-between ${
+                    isDark
+                      ? "bg-[#151a20] border-[#2b333d]"
+                      : "bg-slate-50 border-slate-200"
+                  }`}
                 >
-                  <Play size={16} />
-                  Create Multiplayer Room
-                </button>
+                  <div>
+                    <h2 className="font-bold text-sm mb-2 flex items-center gap-2">
+                      <Users
+                        size={16}
+                        className={isDark ? "text-sky-400" : "text-sky-700"}
+                      />
+                      Join Existing Room
+                    </h2>
+                    <p className={`text-xs mb-3 leading-relaxed ${mutedText}`}>
+                      Enter the 6-character room code shared by the host, or open their invite link directly.
+                    </p>
+                    <label htmlFor="join-code-input" className="sr-only">
+                      Room Code
+                    </label>
+                    <input
+                      id="join-code-input"
+                      type="text"
+                      maxLength={6}
+                      value={joinCode}
+                      onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                      placeholder="ROOM CODE"
+                      className={`w-full px-3 py-2.5 rounded-lg border text-center font-mono text-base font-bold tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-sky-500 mb-3 ${
+                        isDark
+                          ? "bg-[#1e242b] border-[#303944] text-white placeholder:text-slate-500"
+                          : "bg-white border-slate-300 text-slate-900 placeholder:text-slate-400"
+                      }`}
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={connecting}
+                    className="w-full py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold text-sm transition flex items-center justify-center gap-2 shadow"
+                  >
+                    <Wifi size={16} />
+                    {connecting ? "Connecting..." : "Join Room"}
+                  </button>
+                </form>
               </div>
 
-              {/* Join Room Card */}
+              {connError && (
+                <div
+                  role="alert"
+                  className={`p-3 rounded-lg border text-xs font-semibold ${
+                    isDark
+                      ? "bg-red-500/15 border-red-500/35 text-red-300"
+                      : "bg-red-50 border-red-300 text-red-700"
+                  }`}
+                >
+                  {connError}
+                </div>
+              )}
+
               <div
-                className={`rounded-lg border p-4 flex flex-col justify-between ${
-                  theme === "dark"
-                    ? "bg-[#1e2329] border-[#363f48]"
-                    : "bg-slate-50 border-slate-200"
-                }`}
+                className={`text-xs flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-current/10 ${mutedText}`}
               >
-                <div>
-                  <h2 className="font-bold text-sm mb-3 flex items-center gap-2">
-                    <Users size={16} className="text-sky-400" />
-                    Join Existing Room
-                  </h2>
-                  <p className="text-xs opacity-75 mb-3">
-                    Enter the 6-character room code shared by the host, or open their invite link directly.
-                  </p>
-                  <input
-                    type="text"
-                    maxLength={6}
-                    value={joinCode}
-                    onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                    placeholder="ROOM CODE (e.g. MS7K4P)"
-                    className={`w-full px-3 py-2.5 rounded-lg border text-center font-mono text-base font-bold tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-sky-500 mb-3 ${
-                      theme === "dark"
-                        ? "bg-[#14181c] border-[#3a434d] text-white"
-                        : "bg-white border-slate-300 text-slate-900"
-                    }`}
-                  />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => joinRoom()}
-                  className="w-full py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-sm transition flex items-center justify-center gap-2 shadow"
-                >
-                  <Wifi size={16} />
-                  Join Room
-                </button>
+                <span>Easy (9×9 · 10) · Medium (16×16 · 40) · Expert (30×16 · 99)</span>
+                <span>Left-click: Reveal/Chord · Right-click: Flag</span>
               </div>
             </div>
-
-            {connError && (
-              <div className="p-3 rounded-lg bg-red-500/15 border border-red-500/30 text-red-400 text-xs font-medium">
-                {connError}
-              </div>
-            )}
-
-            <div className="text-[11px] opacity-65 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-current/10">
-              <span>Easy (9×9 · 10) · Medium (16×16 · 40) · Expert (30×16 · 99)</span>
-              <span>Left-click: Reveal/Chord · Right-click: Flag</span>
-            </div>
-          </div>
           </div>
 
           <FriendsPanel
@@ -1282,9 +1647,7 @@ export function MultiplayerArena() {
               setJoinCode(code);
               void joinRoom(code);
             }}
-            onProfileName={(name) => {
-              if (!nickname.trim()) setNickname(name);
-            }}
+            onProfileName={handleProfileName}
           />
         </div>
       </div>
@@ -1295,81 +1658,103 @@ export function MultiplayerArena() {
   return (
     <div
       className={`min-h-screen flex flex-col transition-colors ${
-        theme === "dark"
-          ? "bg-[#1b2025] text-slate-100"
-          : "bg-[#dcdcdc] text-slate-900"
+        isDark
+          ? "bg-[#151a20] text-slate-100"
+          : "bg-[#e2e5e9] text-slate-900"
       }`}
     >
       {/* Top Navbar */}
       <header
         className={`border-b px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 ${
-          theme === "dark"
-            ? "bg-[#232930] border-[#343d46]"
-            : "bg-[#c8c8c8] border-[#9a9a9a]"
+          isDark
+            ? "bg-[#1e242b] border-[#303944]"
+            : "bg-white border-slate-300 shadow-xs"
         }`}
       >
-        <div className="flex items-center gap-3">
-          <span className="text-xl">💣</span>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="font-extrabold text-sm sm:text-base">
-                Minesweeper.Online MP
-              </span>
-              <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-mono text-xs font-bold border border-emerald-500/30">
-                {roomCode}
-              </span>
-              <span
-                className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full font-medium ${
-                  connStatus === "connected"
-                    ? "bg-emerald-500/15 text-emerald-400"
-                    : connStatus === "connecting"
-                      ? "bg-amber-500/15 text-amber-400"
-                      : "bg-red-500/15 text-red-400"
-                }`}
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-current" />
-                {connStatus === "connected"
-                  ? isHost
-                    ? "Host"
-                    : "Connected"
-                  : connStatus}
-              </span>
-            </div>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="text-xl" aria-hidden="true">
+            💣
+          </span>
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="font-extrabold text-sm sm:text-base tracking-tight">
+              Minesweeper Multiplayer
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded font-mono text-xs font-bold border ${
+                isDark
+                  ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/35"
+                  : "bg-emerald-50 text-emerald-800 border-emerald-300"
+              }`}
+            >
+              {roomCode}
+            </span>
+            <span
+              className={`inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full font-semibold ${
+                connStatus === "connected"
+                  ? isDark
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "bg-emerald-100 text-emerald-800"
+                  : connStatus === "connecting"
+                    ? isDark
+                      ? "bg-amber-500/15 text-amber-300"
+                      : "bg-amber-100 text-amber-800"
+                    : isDark
+                      ? "bg-red-500/15 text-red-300"
+                      : "bg-red-100 text-red-800"
+              }`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-current" />
+              {connStatus === "connected"
+                ? isHost
+                  ? "Host"
+                  : "Connected"
+                : connStatus}
+            </span>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={copyInviteLink}
+            onClick={() => void copyInviteLink()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition"
           >
             {copiedLink ? <Check size={14} /> : <Copy size={14} />}
-            {copiedLink ? "Copied Invite!" : "Copy Invite Link"}
+            {copiedLink ? "Copied Invite!" : "Copy Invite"}
           </button>
 
           <button
             type="button"
             onClick={() => setSoundOn((s) => !s)}
-            className="p-1.5 rounded-lg border border-current/15 hover:bg-current/10 transition"
+            className={`p-1.5 rounded-lg border transition ${
+              isDark
+                ? "border-slate-700 hover:bg-slate-800 text-slate-200"
+                : "border-slate-300 hover:bg-slate-100 text-slate-700"
+            }`}
             title={soundOn ? "Mute sounds" : "Enable sounds"}
+            aria-label={soundOn ? "Mute sounds" : "Enable sounds"}
           >
             {soundOn ? <Volume2 size={16} /> : <VolumeX size={16} />}
           </button>
 
           <button
             type="button"
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-            className="p-1.5 rounded-lg border border-current/15 hover:bg-current/10 transition"
+            onClick={() => setTheme(isDark ? "light" : "dark")}
+            className={`p-1.5 rounded-lg border transition ${
+              isDark
+                ? "border-slate-700 hover:bg-slate-800 text-slate-200"
+                : "border-slate-300 hover:bg-slate-100 text-slate-700"
+            }`}
             title="Switch Light / Dark theme"
+            aria-label="Switch Light / Dark theme"
           >
-            {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+            {isDark ? <Sun size={16} /> : <Moon size={16} />}
           </button>
 
           <button
             type="button"
             onClick={leaveRoom}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-600/85 hover:bg-red-500 text-white text-xs font-bold transition"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold transition"
           >
             <LogOut size={14} />
             Leave
@@ -1378,19 +1763,19 @@ export function MultiplayerArena() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto p-3 sm:p-5 grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-5 items-start">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto p-3 sm:p-5 grid grid-cols-1 lg:grid-cols-[1fr_360px] gap-5 items-start">
         {/* Left: Game Toolbar & Classic Board */}
-        <section className="flex flex-col items-center w-full overflow-x-auto">
+        <section className="flex flex-col w-full min-w-0">
           {/* Toolbar */}
           <div
-            className={`w-full max-w-4xl mb-4 p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 ${
-              theme === "dark"
-                ? "bg-[#242a31] border-[#363f48]"
-                : "bg-[#d0d0d0] border-[#999]"
+            className={`w-full mb-4 p-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+              isDark
+                ? "bg-[#1e242b] border-[#303944]"
+                : "bg-white border-slate-300 shadow-xs"
             }`}
           >
             {/* Difficulty pills */}
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {(["easy", "intermediate", "expert"] as DifficultyKey[]).map(
                 (d) => (
                   <button
@@ -1398,10 +1783,12 @@ export function MultiplayerArena() {
                     type="button"
                     disabled={!isHost || phase === "playing"}
                     onClick={() => changeSettings({ difficulty: d })}
-                    className={`px-2.5 py-1 rounded text-xs font-bold transition ${
+                    className={`px-2.5 py-1 rounded-md text-xs font-bold transition ${
                       settings.difficulty === d
                         ? "bg-emerald-600 text-white"
-                        : "hover:bg-current/10 disabled:opacity-50"
+                        : isDark
+                          ? "hover:bg-slate-800 text-slate-200 disabled:opacity-45"
+                          : "hover:bg-slate-100 text-slate-800 disabled:opacity-45"
                     }`}
                   >
                     {DIFFICULTIES[d].shortLabel} ({DIFFICULTIES[d].cols}×
@@ -1417,10 +1804,12 @@ export function MultiplayerArena() {
                 type="button"
                 disabled={!isHost || phase === "playing"}
                 onClick={() => changeSettings({ mode: "race" })}
-                className={`px-2.5 py-1 rounded text-xs font-bold transition ${
+                className={`px-2.5 py-1 rounded-md text-xs font-bold transition ${
                   settings.mode === "race"
-                    ? "bg-blue-600 text-white"
-                    : "hover:bg-current/10 disabled:opacity-50"
+                    ? "bg-sky-600 text-white"
+                    : isDark
+                      ? "hover:bg-slate-800 text-slate-200 disabled:opacity-45"
+                      : "hover:bg-slate-100 text-slate-800 disabled:opacity-45"
                 }`}
               >
                 Race (Same Seed)
@@ -1429,10 +1818,12 @@ export function MultiplayerArena() {
                 type="button"
                 disabled={!isHost || phase === "playing"}
                 onClick={() => changeSettings({ mode: "coop" })}
-                className={`px-2.5 py-1 rounded text-xs font-bold transition ${
+                className={`px-2.5 py-1 rounded-md text-xs font-bold transition ${
                   settings.mode === "coop"
-                    ? "bg-blue-600 text-white"
-                    : "hover:bg-current/10 disabled:opacity-50"
+                    ? "bg-sky-600 text-white"
+                    : isDark
+                      ? "hover:bg-slate-800 text-slate-200 disabled:opacity-45"
+                      : "hover:bg-slate-100 text-slate-800 disabled:opacity-45"
                 }`}
               >
                 Co-op (Shared)
@@ -1441,13 +1832,16 @@ export function MultiplayerArena() {
 
             {/* Zoom & Flag mode */}
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setFlagMode((f) => !f)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-bold border transition ${
+                <button
+                  type="button"
+                  onClick={() => setFlagMode((f) => !f)}
+                  aria-pressed={flagMode}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold border transition ${
                   flagMode
-                    ? "bg-red-600 text-white border-red-500"
-                    : "border-current/20 hover:bg-current/10"
+                    ? "bg-red-600 text-white border-red-600"
+                    : isDark
+                      ? "border-slate-700 hover:bg-slate-800 text-slate-200"
+                      : "border-slate-300 hover:bg-slate-100 text-slate-800"
                 }`}
                 title="Toggle Flag Mode (for touchscreens/trackpads)"
               >
@@ -1455,8 +1849,20 @@ export function MultiplayerArena() {
                 {flagMode ? "Flag ON" : "Flag"}
               </button>
 
+              {settings.mode === "race" && board3BV > 0 && (
+                <span
+                  className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold ${
+                    isDark
+                      ? "bg-slate-800 text-slate-300"
+                      : "bg-slate-100 text-slate-700"
+                  }`}
+                >
+                  3BV: {board3BV}
+                </span>
+              )}
+
               <div className="flex items-center gap-1.5 text-xs">
-                <ZoomIn size={14} className="opacity-70" />
+                <ZoomIn size={14} className={mutedText} aria-hidden="true" />
                 <input
                   type="range"
                   min={18}
@@ -1471,109 +1877,152 @@ export function MultiplayerArena() {
             </div>
           </div>
 
-          {/* Stun / Status Banner */}
-          {phase === "lobby" && (
-            <div className="mb-3 px-4 py-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs sm:text-sm font-semibold flex items-center gap-2">
-              <Users size={16} />
-              {isHost
-                ? `Waiting in lobby (${players.length}/${MAX_PLAYERS} players). Click "Start Match" when ready!`
-                : `Waiting for Host to start the match (${players.length}/${MAX_PLAYERS} players)...`}
-            </div>
-          )}
-
-          {isStunned && (
-            <div className="mb-3 px-4 py-2 rounded-lg bg-red-500/20 border border-red-500/40 text-red-300 text-xs sm:text-sm font-bold flex items-center gap-2 animate-pulse">
-              <Zap size={16} />
-              Mine Hit! Stunned for {stunRemaining}s...
-            </div>
-          )}
-
-          {phase === "finished" && (
-            <div className="mb-3 px-4 py-2 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs sm:text-sm font-bold flex items-center gap-2">
-              <Trophy size={16} />
-              {settings.mode === "coop"
-                ? `Team cleared the board in ${elapsedSec}s!`
-                : `Round finished! Top player: ${sortedPlayers[0]?.name ?? "-"}`}
-            </div>
-          )}
-
-          {/* Classic Minesweeper.Online Frame */}
-          <div
-            className={`inline-block p-3 rounded-sm border-[3px] shadow-2xl ${
-              theme === "dark"
-                ? "bg-[#384048] border-t-[#5c6773] border-l-[#5c6773] border-b-[#1d2227] border-r-[#1d2227]"
-                : "bg-[#c0c0c0] border-t-[#ffffff] border-l-[#ffffff] border-b-[#7b7b7b] border-r-[#7b7b7b]"
-            }`}
-          >
-            {/* Board Top Header (.top-area) */}
+          {/* Connection Error Banner */}
+          {connError && (
             <div
-              className={`flex items-center justify-between px-2.5 py-2 mb-2.5 border-[3px] ${
-                theme === "dark"
-                  ? "bg-[#2a3036] border-t-[#1d2227] border-l-[#1d2227] border-b-[#5b6570] border-r-[#5b6570]"
-                  : "bg-[#bdbdbd] border-t-[#7b7b7b] border-l-[#7b7b7b] border-b-[#ffffff] border-r-[#ffffff]"
+              role="alert"
+              className={`mb-3 px-4 py-2 rounded-lg border text-xs sm:text-sm font-semibold ${
+                isDark
+                  ? "bg-red-500/15 border-red-500/35 text-red-300"
+                  : "bg-red-50 border-red-300 text-red-700"
               }`}
             >
-              <LedDisplay
-                value={remainingMines}
-                theme={theme}
-                label="Remaining mines"
-              />
+              {connError}
+            </div>
+          )}
 
-              <button
-                type="button"
-                onClick={() => {
-                  if (isHost) startMatch();
-                }}
-                title={
-                  isHost
-                    ? "Start / Restart Match"
-                    : "Only the Host can start a new round"
-                }
-                className={`w-10 h-10 flex items-center justify-center text-2xl rounded-sm border-2 active:translate-y-px transition ${
-                  theme === "dark"
-                    ? "bg-[#46505a] border-t-[#64717e] border-l-[#64717e] border-b-[#252b31] border-r-[#252b31]"
-                    : "bg-[#c0c0c0] border-t-[#ffffff] border-l-[#ffffff] border-b-[#7b7b7b] border-r-[#7b7b7b]"
+          {/* Status Banners */}
+          <div className="flex flex-col items-center gap-2 mb-3">
+            {phase === "lobby" && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`px-4 py-2 rounded-lg border text-xs sm:text-sm font-semibold flex items-center gap-2 ${
+                  isDark
+                    ? "bg-amber-500/15 border-amber-500/30 text-amber-300"
+                    : "bg-amber-50 border-amber-300 text-amber-800"
                 }`}
               >
-                {smileyEmoji}
-              </button>
+                <Users size={16} />
+                {isHost
+                  ? `Waiting in lobby (${players.length}/${MAX_PLAYERS} players). Click "Start Multiplayer Match" when ready!`
+                  : `Waiting for Host to start the match (${players.length}/${MAX_PLAYERS} players)...`}
+              </div>
+            )}
 
-              <LedDisplay value={elapsedSec} theme={theme} label="Timer" />
+            {isStunned && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`px-4 py-2 rounded-lg border text-xs sm:text-sm font-bold flex items-center gap-2 animate-pulse ${
+                  isDark
+                    ? "bg-red-500/20 border-red-500/40 text-red-300"
+                    : "bg-red-50 border-red-300 text-red-700"
+                }`}
+              >
+                <Zap size={16} />
+                Mine Hit! Stunned for {stunRemaining}s...
+              </div>
+            )}
+
+            {phase === "finished" && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`px-4 py-2 rounded-lg border text-xs sm:text-sm font-bold flex items-center gap-2 ${
+                  isDark
+                    ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
+                    : "bg-emerald-50 border-emerald-300 text-emerald-800"
+                }`}
+              >
+                <Trophy size={16} />
+                {settings.mode === "coop"
+                  ? `Team cleared the board in ${elapsedSec}s!`
+                  : `Round finished! Top player: ${sortedPlayers[0]?.name ?? "-"}`}
+              </div>
+            )}
+          </div>
+
+          {/* Scroll-safe Classic Minesweeper Frame (no items-center on scroll container) */}
+          <div className="w-full overflow-x-auto pb-2">
+            <div
+              className={`mx-auto w-fit p-3 rounded-sm border-[3px] shadow-2xl ${
+                isDark
+                  ? "bg-[#384048] border-t-[#5c6773] border-l-[#5c6773] border-b-[#1d2227] border-r-[#1d2227]"
+                  : "bg-[#c0c0c0] border-t-[#ffffff] border-l-[#ffffff] border-b-[#7b7b7b] border-r-[#7b7b7b]"
+              }`}
+            >
+              {/* Board Top Header */}
+              <div
+                className={`flex items-center justify-between px-2.5 py-2 mb-2.5 border-[3px] ${
+                  isDark
+                    ? "bg-[#2a3036] border-t-[#1d2227] border-l-[#1d2227] border-b-[#5b6570] border-r-[#5b6570]"
+                    : "bg-[#bdbdbd] border-t-[#7b7b7b] border-l-[#7b7b7b] border-b-[#ffffff] border-r-[#ffffff]"
+                }`}
+              >
+                <LedDisplay
+                  value={remainingMines}
+                  theme={theme}
+                  label="Remaining mines"
+                />
+
+                <button
+                  type="button"
+                  disabled={!isHost}
+                  onClick={() => {
+                    if (isHost) startMatch();
+                  }}
+                  title={
+                    isHost
+                      ? "Start / Restart Match"
+                      : "Only the Host can start a new round"
+                  }
+                  aria-label={
+                    isHost
+                      ? "Start or restart match"
+                      : "Match status indicator (host only)"
+                  }
+                  className={`w-10 h-10 flex items-center justify-center text-2xl rounded-sm border-2 transition disabled:cursor-default ${
+                    isHost ? "active:translate-y-px cursor-pointer" : "opacity-90"
+                  } ${
+                    isDark
+                      ? "bg-[#46505a] border-t-[#64717e] border-l-[#64717e] border-b-[#252b31] border-r-[#252b31]"
+                      : "bg-[#c0c0c0] border-t-[#ffffff] border-l-[#ffffff] border-b-[#7b7b7b] border-r-[#7b7b7b]"
+                  }`}
+                >
+                  {smileyEmoji}
+                </button>
+
+                <LedDisplay value={elapsedSec} theme={theme} label="Timer" />
+              </div>
+
+              {/* Grid */}
+              <MinesweeperBoard
+                board={board}
+                theme={theme}
+                tileSize={tileSize}
+                disabled={
+                  phase !== "playing" ||
+                  isStunned ||
+                  (settings.mode === "race" &&
+                    (localStatus === "won" || localStatus === "lost"))
+                }
+                flagMode={flagMode}
+                startHint={null}
+                remoteCursors={remoteCursors}
+                playerColors={playerColorsMap}
+                onReveal={onCellReveal}
+                onFlag={onCellFlag}
+                onChord={onCellChord}
+                onCursorMove={onCursorMove}
+                onPressChange={setIsPressingCell}
+              />
             </div>
-
-            {/* Grid */}
-            <MinesweeperBoard
-              board={board}
-              theme={theme}
-              tileSize={tileSize}
-              disabled={
-                phase !== "playing" ||
-                isStunned ||
-                (settings.mode === "race" &&
-                  (localStatus === "won" || localStatus === "lost"))
-              }
-              flagMode={flagMode}
-              startHint={
-                settings.mode === "race" &&
-                phase === "playing" &&
-                localStatus === "idle" &&
-                match
-                  ? { row: match.startRow, col: match.startCol }
-                  : null
-              }
-              remoteCursors={remoteCursors}
-              playerColors={playerColorsMap}
-              onReveal={onCellReveal}
-              onFlag={onCellFlag}
-              onChord={onCellChord}
-              onCursorMove={onCursorMove}
-              onPressChange={setIsPressingCell}
-            />
           </div>
 
           {/* Host Start / New Round Button */}
           {isHost && (
-            <div className="mt-4 flex items-center gap-3">
+            <div className="mt-3 flex justify-center">
               <button
                 type="button"
                 onClick={startMatch}
@@ -1593,162 +2042,276 @@ export function MultiplayerArena() {
           )}
         </section>
 
-        {/* Right: 8-16 Player Leaderboard & Live Chat */}
-        <aside className="w-full space-y-4">
-          {/* Players Roster */}
+        {/* Right: Tabbed Leaderboard, Chat & Friends */}
+        <aside className="w-full space-y-3">
+          {/* Tab Switcher */}
           <div
-            className={`rounded-xl border p-4 ${
-              theme === "dark"
-                ? "bg-[#232930] border-[#343d46]"
-                : "bg-white border-slate-300"
+            role="tablist"
+            aria-label="Room panels"
+            className={`grid grid-cols-3 gap-1 p-1 rounded-xl border ${
+              isDark
+                ? "bg-[#1e242b] border-[#303944]"
+                : "bg-white border-slate-300 shadow-xs"
             }`}
           >
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="font-bold text-sm flex items-center gap-2">
-                <Users size={16} className="text-emerald-400" />
-                Players ({players.length} / {MAX_PLAYERS})
-              </h2>
-              <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-semibold">
-                8+ Player Room
-              </span>
-            </div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "leaderboard"}
+              onClick={() => setActiveTab("leaderboard")}
+              className={`py-1.5 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+                activeTab === "leaderboard"
+                  ? "bg-emerald-600 text-white shadow-xs"
+                  : isDark
+                    ? "text-slate-300 hover:bg-slate-800"
+                    : "text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              <Trophy size={13} />
+              <span>Players ({players.length})</span>
+            </button>
 
-            <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
-              {sortedPlayers.map((p, idx) => (
-                <div
-                  key={p.id}
-                  className={`p-2.5 rounded-lg border text-xs ${
-                    theme === "dark"
-                      ? "bg-[#1b2025] border-[#2e363f]"
-                      : "bg-slate-50 border-slate-200"
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "chat"}
+              onClick={() => {
+                setActiveTab("chat");
+                setUnreadChat(0);
+              }}
+              className={`py-1.5 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition relative ${
+                activeTab === "chat"
+                  ? "bg-emerald-600 text-white shadow-xs"
+                  : isDark
+                    ? "text-slate-300 hover:bg-slate-800"
+                    : "text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              <MessageSquare size={13} />
+              <span>Chat</span>
+              {unreadChat > 0 && activeTab !== "chat" && (
+                <span className="px-1.5 py-0.2 rounded-full bg-red-600 text-white text-[10px] font-bold">
+                  {unreadChat}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "friends"}
+              onClick={() => setActiveTab("friends")}
+              className={`py-1.5 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+                activeTab === "friends"
+                  ? "bg-emerald-600 text-white shadow-xs"
+                  : isDark
+                    ? "text-slate-300 hover:bg-slate-800"
+                    : "text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              <Users size={13} />
+              <span>Friends</span>
+            </button>
+          </div>
+
+          {/* Tab Panel: Leaderboard */}
+          {activeTab === "leaderboard" && (
+            <div
+              className={`rounded-xl border p-4 ${
+                isDark
+                  ? "bg-[#1e242b] border-[#303944]"
+                  : "bg-white border-slate-300 shadow-xs"
+              }`}
+            >
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="font-bold text-sm flex items-center gap-2">
+                  <Users
+                    size={16}
+                    className={isDark ? "text-emerald-400" : "text-emerald-700"}
+                  />
+                  Leaderboard
+                </h2>
+                <span
+                  className={`text-[11px] px-2 py-0.5 rounded-full font-semibold ${
+                    isDark
+                      ? "bg-emerald-500/15 text-emerald-300"
+                      : "bg-emerald-100 text-emerald-800"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="font-mono text-[11px] opacity-60 w-4">
-                        #{idx + 1}
-                      </span>
+                  {players.length} / {MAX_PLAYERS} Players
+                </span>
+              </div>
+
+              <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
+                {sortedPlayers.map((p, idx) => (
+                  <div
+                    key={p.id}
+                    className={`p-2.5 rounded-lg border text-xs ${
+                      isDark
+                        ? "bg-[#151a20] border-[#2b333d]"
+                        : "bg-slate-50 border-slate-200"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className={`font-mono text-[11px] w-4 ${mutedText}`}>
+                          #{idx + 1}
+                        </span>
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: p.color }}
+                        />
+                        <span className="font-bold truncate">
+                          {p.name}
+                          {p.id === myId && " (You)"}
+                        </span>
+                        {p.isHost && (
+                          <Crown
+                            size={12}
+                            className={`shrink-0 ${
+                              isDark ? "text-amber-400" : "text-amber-600"
+                            }`}
+                            aria-label="Room host"
+                          />
+                        )}
+                      </div>
+
                       <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: p.color }}
-                      />
-                      <span className="font-bold truncate">
-                        {p.name}
-                        {p.id === myId && " (You)"}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                          p.status === "won"
+                            ? isDark
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : "bg-emerald-100 text-emerald-800"
+                            : p.status === "lost"
+                              ? isDark
+                                ? "bg-red-500/20 text-red-300"
+                                : "bg-red-100 text-red-800"
+                              : p.status === "stunned"
+                                ? isDark
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : "bg-amber-100 text-amber-800"
+                                : isDark
+                                  ? "bg-sky-500/15 text-sky-300"
+                                  : "bg-sky-100 text-sky-800"
+                        }`}
+                      >
+                        {p.status === "won" && p.finishTimeMs !== null
+                          ? `🏆 ${(p.finishTimeMs / 1000).toFixed(1)}s`
+                          : p.status === "lost"
+                            ? "💥 Mine"
+                            : p.status === "stunned"
+                              ? "⚡ Stunned"
+                              : p.status === "playing"
+                                ? `${p.progress}%`
+                                : "Ready"}
                       </span>
-                      {p.isHost && (
-                        <Crown size={12} className="text-amber-400 shrink-0" />
-                      )}
                     </div>
 
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
-                        p.status === "won"
-                          ? "bg-emerald-500/20 text-emerald-400"
-                          : p.status === "lost"
-                            ? "bg-red-500/20 text-red-400"
-                            : p.status === "stunned"
-                              ? "bg-amber-500/20 text-amber-400"
-                              : "bg-sky-500/15 text-sky-400"
+                    <div
+                      className={`w-full h-1.5 rounded-full overflow-hidden ${
+                        isDark ? "bg-slate-800" : "bg-slate-200"
                       }`}
                     >
-                      {p.status === "won" && p.finishTimeMs !== null
-                        ? `🏆 ${(p.finishTimeMs / 1000).toFixed(1)}s`
-                        : p.status === "lost"
-                          ? "💥 Mine"
-                          : p.status === "stunned"
-                            ? "⚡ Stunned"
-                            : p.status === "playing"
-                              ? `${p.progress}%`
-                              : "Ready"}
-                    </span>
-                  </div>
+                      <div
+                        className="h-full transition-all duration-200"
+                        style={{
+                          width: `${p.progress}%`,
+                          backgroundColor: p.color,
+                        }}
+                      />
+                    </div>
 
-                  {/* Progress Bar */}
-                  <div className="w-full h-1.5 rounded-full bg-current/10 overflow-hidden">
                     <div
-                      className="h-full transition-all duration-200"
-                      style={{
-                        width: `${p.progress}%`,
-                        backgroundColor: p.color,
-                      }}
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between text-[10px] opacity-65 mt-1">
-                    <span>
-                      Cells: {p.revealedCount} · Flags: {p.flagsCount}
-                    </span>
-                    {p.threeBvPerSec !== null && (
-                      <span>{p.threeBvPerSec} 3BV/s</span>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Friends & Quick Invites */}
-          <FriendsPanel
-            theme={theme}
-            currentRoom={{
-              roomCode,
-              difficulty: settings.difficulty,
-              mode: settings.mode,
-              playerCount: players.length,
-            }}
-            onJoinRoomCode={(code) => {
-              leaveRoom();
-              setJoinCode(code);
-              void joinRoom(code);
-            }}
-          />
-
-          {/* Room Chat */}
-          <div
-            className={`rounded-xl border p-4 flex flex-col h-[280px] ${
-              theme === "dark"
-                ? "bg-[#232930] border-[#343d46]"
-                : "bg-white border-slate-300"
-            }`}
-          >
-            <h2 className="font-bold text-sm mb-2">Room Chat & Feed</h2>
-            <div className="flex-1 overflow-y-auto space-y-1.5 text-xs mb-2 pr-1">
-              {chat.map((m) => (
-                <div key={m.id} className={m.system ? "opacity-75 italic" : ""}>
-                  {!m.system && (
-                    <span
-                      className="font-bold mr-1.5"
-                      style={{ color: m.senderColor }}
+                      className={`flex items-center justify-between text-[11px] mt-1 ${mutedText}`}
                     >
-                      {m.senderName}:
-                    </span>
-                  )}
-                  <span>{m.text}</span>
-                </div>
-              ))}
+                      <span>
+                        Cells: {p.revealedCount} · Flags: {p.flagsCount}
+                      </span>
+                      {p.threeBvPerSec !== null && (
+                        <span>{p.threeBvPerSec} 3BV/s</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
-            <form onSubmit={sendChat} className="flex gap-1.5">
-              <input
-                type="text"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                placeholder="Say hi to the room..."
-                className={`flex-1 px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:ring-1 focus:ring-emerald-500 ${
-                  theme === "dark"
-                    ? "bg-[#1b2025] border-[#343d46] text-white"
-                    : "bg-slate-50 border-slate-300 text-slate-900"
-                }`}
-              />
-              <button
-                type="submit"
-                className="p-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition"
-                aria-label="Send message"
+          )}
+
+          {/* Tab Panel: Room Chat */}
+          {activeTab === "chat" && (
+            <div
+              className={`rounded-xl border p-4 flex flex-col h-[420px] ${
+                isDark
+                  ? "bg-[#1e242b] border-[#303944]"
+                  : "bg-white border-slate-300 shadow-xs"
+              }`}
+            >
+              <h2 className="font-bold text-sm mb-2">Room Chat &amp; Feed</h2>
+              <div
+                ref={chatScrollRef}
+                className="flex-1 overflow-y-auto space-y-1.5 text-xs mb-2.5 pr-1"
               >
-                <Send size={14} />
-              </button>
-            </form>
-          </div>
+                {chat.length === 0 ? (
+                  <p className={`text-xs ${mutedText}`}>No messages yet.</p>
+                ) : (
+                  chat.map((m) => (
+                    <div
+                      key={m.id}
+                      className={m.system ? `italic ${mutedText}` : ""}
+                    >
+                      {!m.system && (
+                        <span
+                          className="font-bold mr-1.5"
+                          style={{ color: m.senderColor }}
+                        >
+                          {m.senderName}:
+                        </span>
+                      )}
+                      <span>{m.text}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+              <form onSubmit={sendChat} className="flex gap-1.5">
+                <label htmlFor="room-chat-input" className="sr-only">
+                  Chat message
+                </label>
+                <input
+                  id="room-chat-input"
+                  type="text"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="Say hi to the room..."
+                  className={`flex-1 px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+                    isDark
+                      ? "bg-[#151a20] border-[#303944] text-white placeholder:text-slate-500"
+                      : "bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400"
+                  }`}
+                />
+                <button
+                  type="submit"
+                  className="p-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition"
+                  aria-label="Send message"
+                >
+                  <Send size={14} />
+                </button>
+              </form>
+            </div>
+          )}
+
+          {/* Tab Panel: Friends */}
+          {activeTab === "friends" && (
+            <FriendsPanel
+              theme={theme}
+              currentRoom={currentRoomSummary}
+              onJoinRoomCode={(code) => {
+                leaveRoom();
+                setJoinCode(code);
+                void joinRoom(code);
+              }}
+              onProfileName={handleProfileName}
+            />
+          )}
         </aside>
       </main>
     </div>

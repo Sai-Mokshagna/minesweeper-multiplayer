@@ -122,59 +122,98 @@ export function populateMines(
   mineCount: number,
   seed: string,
   safeRow: number,
-  safeCol: number
+  safeCol: number,
+  min3bv = 0
 ): CellState[][] {
   const rows = board.length;
-  const cols = board[0].length;
-  const next = board.map((row) => row.map((cell) => ({ ...cell })));
+  const cols = board[0]?.length ?? 0;
+  if (rows === 0 || cols === 0) {
+    return cloneBoard(board);
+  }
 
-  const rng = createSeededRng(`${seed}:${safeRow}:${safeCol}`);
   const safeSet = new Set<string>();
-  safeSet.add(`${safeRow},${safeCol}`);
+  const isSafeInBounds =
+    safeRow >= 0 && safeRow < rows && safeCol >= 0 && safeCol < cols;
+  const safeNeighbors = isSafeInBounds
+    ? getNeighbors(rows, cols, safeRow, safeCol)
+    : [];
+  const safeZoneSize = (isSafeInBounds ? 1 : 0) + safeNeighbors.length;
 
-  // Keep 3x3 safe zone around first click if total cells allow
-  if (rows * cols - 9 >= mineCount) {
-    for (const [nr, nc] of getNeighbors(rows, cols, safeRow, safeCol)) {
-      safeSet.add(`${nr},${nc}`);
+  if (isSafeInBounds) {
+    safeSet.add(`${safeRow},${safeCol}`);
+    // Keep 3x3 safe zone around first click if total cells allow
+    if (rows * cols - safeZoneSize >= mineCount) {
+      for (const [nr, nc] of safeNeighbors) {
+        safeSet.add(`${nr},${nc}`);
+      }
     }
   }
 
-  const candidates: Array<[number, number]> = [];
+  const baseCandidates: Array<[number, number]> = [];
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       if (!safeSet.has(`${r},${c}`)) {
-        candidates.push([r, c]);
+        baseCandidates.push([r, c]);
       }
     }
   }
 
-  // Fisher-Yates shuffle
-  for (let i = candidates.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    const tmp = candidates[i];
-    candidates[i] = candidates[j];
-    candidates[j] = tmp;
-  }
+  const maxAttempts = min3bv > 0 ? 25 : 1;
+  let bestBoard: CellState[][] | null = null;
+  let best3bv = -1;
 
-  const actualMines = Math.min(mineCount, candidates.length);
-  for (let i = 0; i < actualMines; i++) {
-    const [mr, mc] = candidates[i];
-    next[mr][mc].isMine = true;
-  }
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const attemptSeed =
+      attempt === 0
+        ? `${seed}:${safeRow}:${safeCol}`
+        : `${seed}:${safeRow}:${safeCol}:${attempt}`;
+    const rng = createSeededRng(attemptSeed);
+    const next = board.map((row) =>
+      row.map((cell) => ({ ...cell, isMine: false, adjacentMines: 0 }))
+    );
+    const candidates = baseCandidates.slice();
 
-  // Compute adjacent mine counts
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      if (next[r][c].isMine) continue;
-      let count = 0;
-      for (const [nr, nc] of getNeighbors(rows, cols, r, c)) {
-        if (next[nr][nc].isMine) count++;
+    // Fisher-Yates shuffle
+    for (let i = candidates.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = candidates[i];
+      candidates[i] = candidates[j];
+      candidates[j] = tmp;
+    }
+
+    const actualMines = Math.min(mineCount, candidates.length);
+    for (let i = 0; i < actualMines; i++) {
+      const [mr, mc] = candidates[i];
+      next[mr][mc].isMine = true;
+    }
+
+    // Compute adjacent mine counts
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (next[r][c].isMine) continue;
+        let count = 0;
+        for (const [nr, nc] of getNeighbors(rows, cols, r, c)) {
+          if (next[nr][nc].isMine) count++;
+        }
+        next[r][c].adjacentMines = count;
       }
-      next[r][c].adjacentMines = count;
+    }
+
+    if (min3bv <= 0) {
+      return next;
+    }
+
+    const score = calculate3BV(next);
+    if (score > best3bv) {
+      best3bv = score;
+      bestBoard = next;
+    }
+    if (score >= min3bv) {
+      return next;
     }
   }
 
-  return next;
+  return bestBoard ?? cloneBoard(board);
 }
 
 export function cloneBoard(board: CellState[][]): CellState[][] {
@@ -199,8 +238,11 @@ export function revealCell(
   endOnMine = true
 ): RevealResult {
   const rows = board.length;
-  const cols = board[0].length;
+  const cols = board[0]?.length ?? 0;
   const next = cloneBoard(board);
+  if (rows === 0 || cols === 0) {
+    return { board: next, hitMine: false, won: false, revealedCount: 0 };
+  }
   const target = next[row]?.[col];
 
   if (!target || target.isRevealed || target.isFlagged) {
@@ -258,6 +300,7 @@ export function revealCell(
       for (let c = 0; c < cols; c++) {
         if (next[r][c].isMine && !next[r][c].isFlagged) {
           next[r][c].isFlagged = true;
+          next[r][c].flaggedBy = next[r][c].flaggedBy || "auto";
         }
       }
     }
@@ -278,7 +321,10 @@ export function chordCell(
   endOnMine = true
 ): RevealResult {
   const rows = board.length;
-  const cols = board[0].length;
+  const cols = board[0]?.length ?? 0;
+  if (rows === 0 || cols === 0) {
+    return { board, hitMine: false, won: false, revealedCount: 0 };
+  }
   const center = board[row]?.[col];
 
   if (!center || !center.isRevealed || center.adjacentMines === 0) {
@@ -300,7 +346,6 @@ export function chordCell(
   let current = cloneBoard(board);
   let anyHitMine = false;
   let totalRevealed = 0;
-  let won = false;
 
   for (const [nr, nc] of neighbors) {
     const neighbor = current[nr][nc];
@@ -308,11 +353,16 @@ export function chordCell(
       const res = revealCell(current, nr, nc, playerId, endOnMine);
       current = res.board;
       totalRevealed += res.revealedCount;
-      if (res.hitMine) anyHitMine = true;
-      if (res.won) won = true;
+      if (res.hitMine) {
+        anyHitMine = true;
+        if (endOnMine) {
+          break;
+        }
+      }
     }
   }
 
+  const won = endOnMine && anyHitMine ? false : checkWin(current);
   return { board: current, hitMine: anyHitMine, won, revealedCount: totalRevealed };
 }
 
@@ -321,20 +371,23 @@ export function toggleFlag(
   row: number,
   col: number,
   playerId?: string
-): { board: CellState[][]; flagged: boolean } {
+): { board: CellState[][]; flagged: boolean; changed: boolean } {
   const next = cloneBoard(board);
   const cell = next[row]?.[col];
   if (!cell || cell.isRevealed) {
-    return { board: next, flagged: false };
+    return { board: next, flagged: false, changed: false };
   }
   cell.isFlagged = !cell.isFlagged;
   cell.flaggedBy = cell.isFlagged ? playerId : undefined;
-  return { board: next, flagged: cell.isFlagged };
+  return { board: next, flagged: cell.isFlagged, changed: true };
 }
 
 export function checkWin(board: CellState[][]): boolean {
-  for (let r = 0; r < board.length; r++) {
-    for (let c = 0; c < board[0].length; c++) {
+  const rows = board.length;
+  const cols = board[0]?.length ?? 0;
+  if (rows === 0 || cols === 0) return false;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
       const cell = board[r][c];
       if (!cell.isMine && !cell.isRevealed) {
         return false;
@@ -355,8 +408,14 @@ export function countBoardStats(board: CellState[][]): {
   let flagsPlaced = 0;
   let minesExploded = 0;
 
-  for (let r = 0; r < board.length; r++) {
-    for (let c = 0; c < board[0].length; c++) {
+  const rows = board.length;
+  const cols = board[0]?.length ?? 0;
+  if (rows === 0 || cols === 0) {
+    return { totalSafe, revealedSafe, flagsPlaced, minesExploded };
+  }
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
       const cell = board[r][c];
       if (cell.isFlagged) flagsPlaced++;
       if (cell.isMine) {

@@ -142,7 +142,16 @@ export function generateRoomCode(): string {
 }
 
 export function generateId(prefix = "p"): string {
-  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+  let id = "";
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    id = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+  } else {
+    const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+    while (id.length < 8) {
+      id += chars[Math.floor(Math.random() * chars.length)];
+    }
+  }
+  return `${prefix}-${id}`;
 }
 
 export function hostPeerId(roomCode: string): string {

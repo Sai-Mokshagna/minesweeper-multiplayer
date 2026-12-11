@@ -8,20 +8,34 @@ export default function PrivacyPage() {
           Privacy Policy — Minesweeper Multiplayer
         </h1>
         <p className="text-sm text-slate-300">
-          Minesweeper Multiplayer uses Google Sign-In solely to identify players
-          in multiplayer rooms, manage your friends list, and deliver in-app
-          room invitations.
+          Minesweeper Multiplayer uses Google Sign-In or optional Guest mode to
+          identify players in multiplayer rooms, manage your friends list, and
+          deliver in-app room invitations.
         </p>
         <section className="space-y-2 text-sm text-slate-300">
           <h2 className="font-bold text-white">Information We Use</h2>
           <ul className="list-disc pl-5 space-y-1">
             <li>
-              Your Google name, email address, and profile picture (provided by
-              Google OAuth when you sign in).
+              <strong>Google Sign-In:</strong> Your Google name, email address,
+              and profile picture (provided by Google OAuth when you sign in).
             </li>
             <li>
-              Your friends list, online room presence, and active room invites,
-              stored in Upstash Redis.
+              <strong>Guest mode:</strong> Your chosen guest display name and
+              identifier are saved locally in your browser&apos;s{" "}
+              <code>localStorage</code> and scoped on the server into an
+              isolated guest namespace (<code>guest:&lt;handle&gt;@local.guest</code>)
+              so guests cannot impersonate Google-authenticated accounts.
+            </li>
+            <li>
+              <strong>Presence &amp; social data:</strong> Your friends list,
+              online status (via 5-second presence polling updating{" "}
+              <code>lastSeen</code>), current room presence, and active room
+              invites.
+            </li>
+            <li>
+              <strong>Storage:</strong> Social data is persisted in Upstash
+              Redis when configured, or falls back to ephemeral in-memory server
+              storage when Redis environment variables are not configured.
             </li>
           </ul>
         </section>
